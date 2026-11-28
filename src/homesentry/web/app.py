@@ -16,7 +16,7 @@ from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 
-from .. import __version__, agent, data_dir, netmap, plan, wizard
+from .. import __version__, agent, data_dir, dns, netmap, plan, wizard
 from ..llm import LLM, OllamaClient, parse_json_reply
 from ..scan import run_scan
 from ..store import Store
@@ -168,13 +168,27 @@ def create_app(store: Store | None = None, llm: LLM | None = None) -> FastAPI:
             },
         )
 
+    def _accept(device_id: int, fkey: str, note: str) -> None:
+        """Accept a finding. A DNS finding also means "I changed it": the set it was raised
+        for becomes the baseline. Only if the stored set still raises exactly this finding:
+        when a scan stored another set after the page was drawn, nothing is accepted (the
+        page then shows the current finding, to accept or not). The baseline moves first: if
+        the request dies before the accept lands, the finding is still listed (a high one) or
+        gone because its set is the baseline now (a medium one); neither leaves an accepted
+        key over a baseline the owner moved away from."""
+        if dns.is_dns_fkey(fkey):
+            dev = S().device(device_id) or {}
+            if not dns.rebaseline(S(), device_id, fkey, dev.get("ip"), dev.get("network")):
+                return
+        S().accept_risk(device_id, fkey, note)
+
     @app.post("/plan/accept")
     def plan_accept(key: Annotated[str, Form()], note: Annotated[str, Form()] = ""):
         a = next((a for a in plan.build(S())["actions"] if a["key"] == key), None)
         if a is None:
             raise HTTPException(404)
         for f in a["findings"]:
-            S().accept_risk(f["device_id"], f["fkey"], note)
+            _accept(f["device_id"], f["fkey"], note)
         return RedirectResponse("/plan", status_code=303)
 
     @app.post("/plan/unaccept")
@@ -316,7 +330,7 @@ def create_app(store: Store | None = None, llm: LLM | None = None) -> FastAPI:
     def device_accept(
         device_id: int, fkey: Annotated[str, Form()], note: Annotated[str, Form()] = ""
     ):
-        S().accept_risk(device_id, fkey, note)
+        _accept(device_id, fkey, note)
         return RedirectResponse(f"/device/{device_id}", status_code=303)
 
     @app.post("/device/{device_id}/unaccept")

@@ -86,10 +86,19 @@ def _run_scan(store, ports, threats, gateway, log, extra) -> dict[str, Any]:
         summary["local_network_blocked"] = True
     if ports and not ports_ok:
         log("port scan did not complete; keeping the previous port evidence")
+    upstream_dns = None
     if gateway:
         gw = _gateway_pass(store, nets_ctx[0] if nets_ctx else None, entries, log)
         if gw:
+            upstream_dns = gw.pop("wan_dns", None)
             summary["gateway"] = gw
+    # every LAN this machine is on gets its DHCP lease recorded on that LAN's gateway; the
+    # gateway reader (and so the upstream set) and the machine-wide resolver config belong
+    # to the primary one
+    for i, ctx in enumerate(nets_ctx):
+        dns_sum = _dns_pass(store, ctx, upstream_dns if i == 0 else None, log, primary=i == 0)
+        if dns_sum and i == 0:
+            summary["dns"] = dns_sum
     store.mark_presence(started, networks=scanned)
     if threats:
         from . import threat
@@ -350,12 +359,60 @@ def _gateway_pass(store, ctx, entries, log) -> dict[str, Any] | None:
         "firmware": cfg.get("firmware"),
         "clients": len(cfg["clients"]),
         "new_offline": offline,
+        "wan_dns": cfg.get("wan_dns") or None,  # popped by the caller for the DNS pass
     }
     log(
         f"gateway: {cfg.get('vendor')} {cfg.get('model')} fw {cfg.get('firmware')}; "
         f"{len(cfg['clients'])} DHCP clients, {offline} new offline devices"
     )
+    for page, err in (cfg.get("optional_failed") or {}).items():
+        # e.g. the WAN page: its DNS servers keep their previous value, so say so
+        log(f"gateway: could not read {page} this scan ({err}); keeping its previous data")
+    if cfg.get("optional_failed"):
+        summary["optional_failed"] = sorted(cfg["optional_failed"])
     return summary
+
+
+def _dns_pass(store, ctx, upstream, log, primary: bool = True) -> dict[str, Any] | None:
+    """Record which DNS servers this LAN is told to use (DHCP) and, when the gateway was
+    read this scan, which ones the gateway forwards to. Both live on the gateway's device
+    record; the first sight is the baseline, changes become events and findings. A
+    secondary LAN reads only its own interface's lease, never the machine-wide config."""
+    from . import dns
+
+    if not ctx or not ctx.get("gateway"):
+        return None
+    # this LAN's gateway: two LANs can both have a 192.168.1.1, so the network must match
+    # (and a replaced gateway's old record must not win: most recently seen first)
+    gws = sorted(
+        (d for d in store.devices() if d["ip"] == ctx["gateway"] and d["mac"]),
+        key=lambda d: d.get("last_seen") or 0,
+        reverse=True,
+    )
+    # Every sighting records its network (upsert_seen), and this LAN was swept just before,
+    # so its gateway carries this CIDR; a record without one is never guessed at.
+    gw = next((d for d in gws if d.get("network") == ctx.get("cidr")), None)
+    if gw is None:
+        return None
+    got = dns.collect(ctx, global_ok=primary)
+    if got is None and upstream is None:
+        if primary:
+            log("dns: could not read this machine's DNS servers (no nmcli/resolvectl/ipconfig?)")
+        return None
+    cur = dns.record(
+        store,
+        gw["id"],
+        dhcp=got["servers"] if got else None,
+        via=got["via"] if got else None,
+        upstream=upstream,
+    )
+    said = dns.describe(cur["dhcp"], ctx["gateway"], ctx["cidr"])
+    up = dns.describe(cur["upstream"], ctx["gateway"], ctx["cidr"]) if cur["upstream"] else None
+    log(
+        f"dns: DHCP hands out {said} (via {cur.get('via')})"
+        + (f"; gateway forwards to {up}" if up else "")
+    )
+    return {"dhcp": said, "upstream": up, "via": cur.get("via")}
 
 
 def _stale_nat(prior: list[dict[str, Any]], vendor, rnd: bool, selfr) -> bool:

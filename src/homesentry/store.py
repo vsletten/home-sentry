@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -63,6 +65,7 @@ class Store:
         self.path = str(path)
         self.db = sqlite3.connect(self.path, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
+        self._write_lock = threading.Lock()  # update_evidence's transactions, across threads
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.executescript(SCHEMA)
         cols = {r["name"] for r in self.db.execute("PRAGMA table_info(devices)")}
@@ -221,6 +224,60 @@ class Store:
             (device_id, source, key),
         )
         self.db.commit()
+
+    def update_evidence(
+        self,
+        device_id: int,
+        source: str,
+        fn: Callable[[list[dict[str, Any]]], dict[str, str] | None],
+    ) -> dict[str, str] | None:
+        """Read-modify-write of one device's evidence as a single IMMEDIATE transaction.
+
+        `fn` gets the device's evidence rows and returns {key: value} to store under `source`
+        (each key's old rows are replaced), or None to change nothing.
+
+        It runs on a connection of its own, so nothing else (another thread's statements on
+        the shared connection, another process such as a CLI scan beside the web app) can
+        commit or roll back part of it, or write between its read and its write; a crash
+        leaves the old rows or the new ones, never a deleted key without its replacement."""
+        with self._write_lock:
+            if self.path == ":memory:":  # one private database: the shared connection is it
+                return self._update_evidence(self.db, device_id, source, fn)
+            conn = sqlite3.connect(self.path, timeout=30)
+            conn.row_factory = sqlite3.Row
+            try:
+                return self._update_evidence(conn, device_id, source, fn)
+            finally:
+                conn.close()
+
+    @staticmethod
+    def _update_evidence(conn, device_id, source, fn) -> dict[str, str] | None:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            rows = conn.execute(
+                "SELECT source, key, value, ts FROM evidence WHERE device_id=?"
+                " ORDER BY source, key",
+                (device_id,),
+            ).fetchall()
+            values = fn([dict(r) for r in rows])
+            if values is None:
+                conn.rollback()
+                return None
+            now = time.time()
+            for key, value in values.items():
+                conn.execute(
+                    "DELETE FROM evidence WHERE device_id=? AND source=? AND key=?",
+                    (device_id, source, key),
+                )
+                conn.execute(
+                    "INSERT INTO evidence(device_id, source, key, value, ts) VALUES(?,?,?,?,?)",
+                    (device_id, source, key, value, now),
+                )
+            conn.commit()
+            return values
+        except BaseException:
+            conn.rollback()
+            raise
 
     def evidence(self, device_id: int) -> list[dict[str, Any]]:
         rows = self.db.execute(
