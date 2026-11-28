@@ -94,8 +94,11 @@ def test_parsers_per_os_tool():
 def test_collect_prefers_the_lease_itself_then_falls_back(monkeypatch):
     calls = []
 
+    nmcli_eth0 = ["nmcli", "-t", "-f", "DHCP4.OPTION,DHCP6.OPTION", "device", "show", "eth0"]
+
     def linux_run(cmd, timeout=30):
         calls.append(cmd[0])
+        assert cmd in (nmcli_eth0, ["resolvectl", "dns"]), cmd  # this interface, exactly
         return {"nmcli": "", "resolvectl": RESOLVECTL}.get(cmd[0])
 
     monkeypatch.setattr(netinfo, "platform", lambda: "linux")
@@ -107,7 +110,7 @@ def test_collect_prefers_the_lease_itself_then_falls_back(monkeypatch):
 
     def lease_run(cmd, timeout=30):
         calls.append(cmd[0])
-        return {"nmcli": NMCLI, "resolvectl": RESOLVECTL}.get(cmd[0])
+        return NMCLI if cmd == nmcli_eth0 else None  # a wrong interface gets no lease
 
     got = dns.collect({"iface": "eth0"}, run=lease_run)
     assert got["via"] == "dhcp (nmcli)" and got["servers"][:2] == ["10.99.0.1", "75.75.75.75"]
@@ -244,6 +247,26 @@ def test_rebaseline_only_blesses_the_set_the_owner_saw(tmp_path):
     )
     assert dns.rebaseline(st, did, watch.finding_key(now[0]), GW, CIDR) is True
     assert dns.stored(st.evidence(did), "baseline")["upstream"] == [ODD[1]]
+
+
+def test_stale_accept_click_accepts_nothing(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from homesentry.web.app import create_app
+
+    monkeypatch.setenv("HOMESENTRY_HOME", str(tmp_path))
+    st = Store(tmp_path / "t.db")
+    did = st.upsert_seen("00:11:22:00:00:01", GW, None, "Technicolor", network=CIDR)
+    dns.record(st, did, dhcp=[GW], via="dhcp (nmcli)", upstream=["75.75.75.75"])
+    dns.record(st, did, dhcp=[GW], via="dhcp (nmcli)", upstream=[ODD[0]])  # the page shows A
+    ev = st.evidence(did)
+    stale = watch.finding_key(dns.findings(dns.stored(ev), dns.stored(ev, "baseline"), GW, CIDR)[0])
+    dns.record(st, did, dhcp=[GW], via="dhcp (nmcli)", upstream=[ODD[1]])  # a scan stores B
+    client = TestClient(create_app(st))
+    r = client.post(f"/device/{did}/accept", data={"fkey": stale}, follow_redirects=False)
+    assert r.status_code == 303
+    assert (did, stale) not in st.accepted()  # A's key is not kept to hide A if it returns
+    assert dns.stored(st.evidence(did), "baseline")["upstream"] == ["75.75.75.75"]
 
 
 def test_evidence_update_is_one_transaction(tmp_path):

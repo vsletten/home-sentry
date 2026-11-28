@@ -170,14 +170,16 @@ def create_app(store: Store | None = None, llm: LLM | None = None) -> FastAPI:
 
     def _accept(device_id: int, fkey: str, note: str) -> None:
         """Accept a finding. A DNS finding also means "I changed it": the set it was raised
-        for becomes the baseline, but only if the stored set still raises exactly this
-        finding (a scan in between may have stored a set the owner never saw). The baseline
-        moves first: if the request dies before the accept lands, the finding is still
-        listed (a high one) or gone because its set is the baseline now (a medium one);
-        neither leaves an accepted key over a baseline the owner moved away from."""
+        for becomes the baseline. Only if the stored set still raises exactly this finding:
+        when a scan stored another set after the page was drawn, nothing is accepted (the
+        page then shows the current finding, to accept or not). The baseline moves first: if
+        the request dies before the accept lands, the finding is still listed (a high one) or
+        gone because its set is the baseline now (a medium one); neither leaves an accepted
+        key over a baseline the owner moved away from."""
         if dns.is_dns_fkey(fkey):
             dev = S().device(device_id) or {}
-            dns.rebaseline(S(), device_id, fkey, dev.get("ip"), dev.get("network"))
+            if not dns.rebaseline(S(), device_id, fkey, dev.get("ip"), dev.get("network")):
+                return
         S().accept_risk(device_id, fkey, note)
 
     @app.post("/plan/accept")

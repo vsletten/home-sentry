@@ -389,9 +389,9 @@ def _dns_pass(store, ctx, upstream, log, primary: bool = True) -> dict[str, Any]
         key=lambda d: d.get("last_seen") or 0,
         reverse=True,
     )
+    # Every sighting records its network (upsert_seen), and this LAN was swept just before,
+    # so its gateway carries this CIDR; a record without one is never guessed at.
     gw = next((d for d in gws if d.get("network") == ctx.get("cidr")), None)
-    if gw is None:
-        gw = next((d for d in gws if not d.get("network")), None)
     if gw is None:
         return None
     got = dns.collect(ctx, global_ok=primary)
