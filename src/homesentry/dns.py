@@ -19,7 +19,7 @@ and the Ask analyst's scrubber redacts them from details before anything leaves.
 
 Reading the lease needs no root anywhere:
     Linux   nmcli (the DHCP option itself), then resolvectl, then /etc/resolv.conf
-    macOS   ipconfig getpacket <if> (the DHCP ACK itself), then scutil --dns
+    macOS   ipconfig getpacket/getv6packet <if>, plus interface-scoped scutil --dns
 """
 
 from __future__ import annotations
@@ -131,8 +131,8 @@ def classify(ip: str, gateway: str | None = None, cidr: str | None = None) -> tu
             # accept it once)
             return "public", "an unrecognized private resolver outside your LAN"
         return "lan", "a private address"
-    if a.version == 6 and a.is_private:
-        return "lan", "a private address"  # ULA (fd00::/8): routers advertise themselves so
+    if a.version == 6 and a in ipaddress.ip_network("fc00::/7"):
+        return "lan", "a private address"  # ULA, not documentation/reserved IPv6
     if a.is_link_local:
         return "lan", "a link-local address"
     if name := KNOWN.get(ip):
@@ -217,20 +217,32 @@ def parse_ipconfig_packet(text: str) -> list[str]:
     return _clean(re.split(r"[,\s]+", m.group(1).strip())) if m else []
 
 
-def parse_scutil(text: str) -> list[str]:
-    """macOS `scutil --dns`: the nameservers of resolver #1 (the default resolver)."""
+def parse_ipconfig_v6packet(text: str) -> list[str]:
+    """macOS DHCPv6 option 23: `DNS_SERVERS (23) Length 32: addr, addr`.
+    Format from Apple's bootp/bootplib/DHCPv6Options.c; ignore other address options."""
     out: list[str] = []
-    in_first = False
-    for line in text.splitlines():
-        s = line.strip()
-        if s.startswith("resolver #"):
-            if in_first:
-                break
-            in_first = s == "resolver #1"
-            continue
-        if in_first and (m := re.match(r"nameserver\[\d+\]\s*:\s*(\S+)", s)):
-            out.append(m.group(1))
+    for m in re.finditer(r"^[ \t]*DNS_SERVERS \(23\) Length \d+:[ \t]*([^\n]*)", text, re.M):
+        out.extend(re.split(r"[,\s]+", m.group(1).strip()))
     return _clean(out)
+
+
+def parse_scutil(text: str, iface: str | None = None, global_ok: bool = True) -> list[str]:
+    """Nameservers bound to exactly `iface`, in displayed order (including scoped queries).
+    If none exist, only an unscoped default resolver may be used as a global fallback.
+    With no iface, retain the default-resolver parser used by diagnostic callers."""
+    blocks = re.split(r"(?m)^\s*resolver #", text)[1:]
+    out: list[str] = []
+    glob: list[str] = []
+    for i, block in enumerate(blocks):
+        servers = re.findall(r"(?m)^\s*nameserver\[\d+\]\s*:\s*(\S+)", block)
+        if iface is None:
+            return _clean(servers)  # first/default resolver only
+        scoped = re.search(r"(?m)^\s*if_index\s*:\s*\d+\s+\(([^)]+)\)", block)
+        if scoped and scoped.group(1) == iface:
+            out.extend(servers)
+        elif i == 0 and not re.search(r"(?m)^\s*if_index\s*:", block):
+            glob = servers
+    return _clean(out) or (_clean(glob) if global_ok else [])
 
 
 def _clean(ips: list[str]) -> list[str]:
@@ -266,9 +278,22 @@ def collect(ctx: dict[str, str], run=None, global_ok: bool = True) -> dict[str, 
         if s := parse_resolv_conf(text):
             return {"servers": s, "via": "resolv.conf"}
     elif plat == "darwin":
-        if s := parse_ipconfig_packet(run(["ipconfig", "getpacket", iface]) or ""):
-            return {"servers": s, "via": "dhcp (ipconfig)"}
-        if global_ok and (s := parse_scutil(run(["scutil", "--dns"]) or "")):
+        v4 = parse_ipconfig_packet(run(["ipconfig", "getpacket", iface]) or "")
+        v6 = parse_ipconfig_v6packet(run(["ipconfig", "getv6packet", iface]) or "")
+        lease = _clean(v4 + v6)
+        text = run(["scutil", "--dns"]) or ""
+        # RA DNS can exist without DHCPv6. Never stop at a successful DHCPv4 lease.
+        # When leases exist, supplement only IPv6 from this interface, not a global list.
+        own = parse_scutil(text, iface, global_ok=False) if iface else []
+        extra = [ip for ip in own if ":" in ip and ip not in lease]
+        if lease:
+            return {
+                "servers": lease + extra,
+                # Mixed config must not claim every address came from DHCP.
+                "via": "ipconfig + scutil (interface)" if extra else "dhcp (ipconfig)",
+                **({"lease_servers": lease} if extra else {}),
+            }
+        if iface and (s := parse_scutil(text, iface, global_ok)):
             return {"servers": s, "via": "scutil"}
     return None
 
@@ -293,6 +318,7 @@ def record(
     dhcp: list[str] | None,
     via: str | None,
     upstream: list[str] | None,
+    lease_servers: list[str] | None = None,
 ) -> dict[str, Any]:
     """Store what we saw this scan. A part we could not read this time (no gateway read,
     nmcli missing) keeps its previous value: 'unknown right now' is not 'changed'.
@@ -310,6 +336,12 @@ def record(
             upstream=upstream if upstream is not None else prev.get("upstream") or [],
             via=via or prev.get("via"),
         )
+        # A mixed macOS list retains which addresses really came from a lease, so adding
+        # an OS-configured IPv6 resolver cannot downgrade an unrecognized DHCP resolver.
+        if dhcp is None and "lease_servers" in prev:
+            cur["lease_servers"] = prev["lease_servers"]
+        elif dhcp is not None and lease_servers is not None:
+            cur["lease_servers"] = [ip for ip in _clean(lease_servers) if ip in dhcp]
         base = stored(ev, "baseline") or {}
         nb = dict(base)
         if not nb.get("dhcp") and cur["dhcp"]:
@@ -386,6 +418,7 @@ def findings(
     )
     u_dhcp, u_up = unrecognized(dhcp, gateway, cidr), unrecognized(up, gateway, cidr)
     unknown = u_dhcp + [ip for ip in u_up if ip not in u_dhcp]
+    unknown_in_lease = any(ip in (cur.get("lease_servers") or []) for ip in u_dhcp)
     if unknown:
 
         def n_addr(n: int) -> str:
@@ -409,7 +442,7 @@ def findings(
             {
                 # high when the house is affected for sure (the lease, or the gateway itself);
                 # one machine's own config is worth a look, not an alarm
-                "severity": "high" if u_up or lease else "medium",
+                "severity": "high" if u_up or lease or unknown_in_lease else "medium",
                 "kind": "config",
                 "title": f"DNS points at an unrecognized resolver (set {fingerprint(dhcp, up)})",
                 "detail": (

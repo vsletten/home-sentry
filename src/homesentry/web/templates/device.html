@@ -36,6 +36,7 @@ td:first-child{color:var(--mute);white-space:nowrap}
     <div class="meter"><i style="width:{{ ((d.confidence or 0)*100)|int }}%"></i></div>
 
     <h3 style="margin:18px 0 6px;font-size:14px">🛡️ Findings ({{ findings|length }})</h3>
+    <p class="small mute">Accepting a DNS finding re-baselines the current resolver set. Undo accept removes the acceptance only; it does not restore the old DNS baseline.</p>
     {% if not findings %}<p class="small mute">Nothing flagged. Run a scan with <i>+ port scan</i> to look at services.</p>{% endif %}
     {% for f in findings %}
     <details class="finding {{ 'acc' if f.accepted }}" {% if f.severity in ("critical","high") and not f.accepted %}open{% endif %}>
