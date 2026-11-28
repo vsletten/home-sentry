@@ -435,8 +435,31 @@ def run(store: Store, log=print) -> dict[str, Any]:
     os_cycles = {p: intel.eol_cycles(p) for p in sorted(products)}
     total: dict[str, int] = {}
     for d in devices:
-        fs = assess_device(d, evid[d["id"]], kev, nvd, cycles, os_cycles)
-        store.replace_findings(d["id"], fs)
+        for attempt in range(3):
+            snapshot = evid[d["id"]]
+            fs = assess_device(d, snapshot, kev, nvd, cycles, os_cycles)
+            if store.replace_findings(d["id"], fs, expected_evidence=snapshot):
+                break
+            log(f"device {d['id']}: evidence changed during assessment (attempt {attempt + 1}/3)")
+            if attempt == 2:
+                # Never publish an obsolete assessment, even under sustained churn. Count
+                # only the retained rows, not the rejected findings, and let the next pass retry.
+                fs = store.findings(d["id"])
+                break
+            evid[d["id"]] = snapshot = store.evidence(d["id"])
+            # Changed evidence may introduce products that the original snapshot did not
+            # need. Fetch their intelligence outside the replacement transaction.
+            for comp in components(snapshot):
+                for vp in comp["cpes"]:
+                    if vp not in nvd:
+                        nvd[vp] = intel.nvd_product(*vp, log=log)
+                if comp["name"] == "Linux kernel" and not want_kernel:
+                    cycles = intel.eol_cycles("linux")
+                    want_kernel = True
+            for rel in os_releases(snapshot):
+                p = rel["product"]
+                if p not in os_cycles:
+                    os_cycles[p] = intel.eol_cycles(p)
         for f in fs:
             total[f["severity"]] = total.get(f["severity"], 0) + 1
     log("findings: " + json.dumps(total))

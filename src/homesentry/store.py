@@ -65,7 +65,7 @@ class Store:
         self.path = str(path)
         self.db = sqlite3.connect(self.path, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
-        self._write_lock = threading.Lock()  # update_evidence's transactions, across threads
+        self._write_lock = threading.Lock()  # short evidence/finding transactions across threads
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.executescript(SCHEMA)
         cols = {r["name"] for r in self.db.execute("PRAGMA table_info(devices)")}
@@ -306,26 +306,66 @@ class Store:
         return out
 
     # ---- findings ------------------------------------------------------
-    def replace_findings(self, device_id: int, findings: list[dict[str, Any]]) -> None:
-        now = time.time()
-        self.db.execute("DELETE FROM findings WHERE device_id=?", (device_id,))
-        self.db.executemany(
-            "INSERT INTO findings(device_id, ts, severity, kind, title, detail, data)"
-            " VALUES(?,?,?,?,?,?,?)",
-            [
-                (
-                    device_id,
-                    now,
-                    f["severity"],
-                    f["kind"],
-                    f["title"],
-                    f.get("detail"),
-                    json.dumps(f.get("data") or {}),
-                )
-                for f in findings
-            ],
-        )
-        self.db.commit()
+    def replace_findings(
+        self,
+        device_id: int,
+        findings: list[dict[str, Any]],
+        *,
+        expected_evidence: list[dict[str, Any]] | None = None,
+    ) -> bool:
+        """Publish only if the assessed evidence is still current; False changes nothing.
+
+        Compare the complete snapshot, not max(ts): deleting/replacing a non-newest row
+        must invalidate it too. The private connection keeps another thread's commit on
+        self.db from ending the check/write transaction. No assessment or I/O runs here.
+        """
+        with self._write_lock:
+            conn = self.db if self.path == ":memory:" else sqlite3.connect(self.path, timeout=30)
+            conn.row_factory = sqlite3.Row
+            try:
+                return self._replace_findings(conn, device_id, findings, expected_evidence)
+            finally:
+                if conn is not self.db:
+                    conn.close()
+
+    @staticmethod
+    def _replace_findings(conn, device_id, findings, expected_evidence) -> bool:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            if expected_evidence is not None:
+                rows = conn.execute(
+                    "SELECT source, key, value, ts FROM evidence WHERE device_id=?", (device_id,)
+                ).fetchall()
+
+                def snapshot(rows):
+                    return sorted((r["source"], r["key"], r["value"], r["ts"]) for r in rows)
+
+                if snapshot(rows) != snapshot(expected_evidence):
+                    conn.rollback()
+                    return False
+            now = time.time()
+            conn.execute("DELETE FROM findings WHERE device_id=?", (device_id,))
+            conn.executemany(
+                "INSERT INTO findings(device_id, ts, severity, kind, title, detail, data)"
+                " VALUES(?,?,?,?,?,?,?)",
+                [
+                    (
+                        device_id,
+                        now,
+                        f["severity"],
+                        f["kind"],
+                        f["title"],
+                        f.get("detail"),
+                        json.dumps(f.get("data") or {}),
+                    )
+                    for f in findings
+                ],
+            )
+            conn.commit()
+            return True
+        except BaseException:
+            conn.rollback()
+            raise
 
     def findings(self, device_id: int | None = None) -> list[dict[str, Any]]:
         q = "SELECT * FROM findings" + (" WHERE device_id=?" if device_id else "")
