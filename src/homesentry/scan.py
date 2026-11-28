@@ -133,17 +133,21 @@ def ingest_probe(store: Store, probe: dict[str, Any], sensor: str, log=print) ->
         started = time.time()
         before = watch.snapshot(store)
         entries = kblib.load()
+        local_scope_known = True
         try:
             local = {c["cidr"] for c in discover.lan_contexts()}
         except RuntimeError:
+            local_scope_known = False
             local = set()
+            log("dns: local network scope is unknown; keeping previous sensor DNS evidence")
         own = sensors.sensor_macs(probe)
         nets = []
         for net in sensors.networks_from_probe(probe, sensor):
             if net["ctx"]["cidr"] in local:
                 continue
             nets.append(_apply_network(store, net, {}, entries, log, sensor_macs=own))
-            _sensor_dns_pass(store, net, log)
+            if local_scope_known:
+                _sensor_dns_pass(store, net, log)
             local.add(net["ctx"]["cidr"])
         store.mark_presence(started, networks=[n["cidr"] for n in nets])
         threat.run(store, log=log)
@@ -404,6 +408,7 @@ def _sensor_dns_pass(store, net, log=print) -> None:
         or not isinstance(got.get("servers"), list)
         or not all(isinstance(ip, str) for ip in got["servers"])
         or not isinstance(got.get("via"), str)
+        or not got["via"].strip()
         or (
             "lease_servers" in got
             and (

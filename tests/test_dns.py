@@ -566,6 +566,79 @@ def test_sensor_dns_baseline_change_and_unread_lease(house, monkeypatch, ingesti
     assert len([e for e in st.events() if e["kind"] == "dns_changed"]) == 1
 
 
+@pytest.mark.parametrize("scope", ["unknown", "local", "remote"])
+def test_manual_sensor_dns_requires_known_remote_scope(house, monkeypatch, scope):
+    from homesentry import discover, scan
+
+    st, _ = house
+    mac = "00:11:22:00:00:01"
+    did = st.upsert_seen(mac, GW, None, "TestCo", network=CIDR)
+    dns.record(st, did, dhcp=[GW], via="dhcp (nmcli)", upstream=None, network=CIDR)
+    previous = [e for e in st.evidence(did) if e["source"] == "dns"]
+
+    def local_contexts():
+        if scope == "unknown":
+            raise RuntimeError("local discovery failed")
+        return [{"cidr": CIDR}] if scope == "local" else []
+
+    monkeypatch.setattr(discover, "lan_contexts", local_contexts)
+    net = {
+        "cidr": CIDR,
+        "iface": "en0",
+        "gateway": GW,
+        "local_ip": "10.99.0.30",
+        "hosts": {GW: {"mac": mac}},
+        "dns": {"servers": [ODD[0]], "via": "dhcp (ipconfig)"},
+    }
+    logs = []
+    result = scan.ingest_probe(st, {"networks": [net]}, "test-sensor", log=logs.append)
+    changed = [e for e in st.events() if e["kind"] == "dns_changed"]
+    if scope == "remote":
+        assert dns.stored(st.evidence(did))["dhcp"] == [ODD[0]]
+        assert len(changed) == 1 and changed[0]["device_id"] == did
+    else:
+        assert [e for e in st.evidence(did) if e["source"] == "dns"] == previous
+        assert not changed
+    if scope == "unknown":
+        # Legacy best-effort inventory still imports; only DNS authority fails closed.
+        assert result["networks"][0]["hosts"] == 1
+        assert any("local network scope is unknown" in msg for msg in logs)
+    elif scope == "local":
+        assert result["networks"] == []
+
+
+@pytest.mark.parametrize("via", ["", "   ", "\t\n", None, " resolv.conf "])
+def test_sensor_dns_requires_nonblank_source(house, monkeypatch, via):
+    from homesentry import discover, scan
+
+    st, _ = house
+    monkeypatch.setattr(discover, "lan_contexts", lambda: [])
+    mac = "00:11:22:00:00:01"
+    did = st.upsert_seen(mac, GW, None, "TestCo", network=CIDR)
+    dns.record(st, did, dhcp=[GW], via="dhcp (nmcli)", upstream=None, network=CIDR)
+    previous = [e for e in st.evidence(did) if e["source"] == "dns"]
+    baseline = dns.stored(previous, "baseline")
+    net = {
+        "cidr": CIDR,
+        "iface": "en0",
+        "gateway": GW,
+        "local_ip": "10.99.0.30",
+        "hosts": {GW: {"mac": mac}},
+        "dns": {"servers": [ODD[0]], "via": via},
+    }
+    scan.ingest_probe(st, {"networks": [net]}, "test-sensor", log=lambda m: None)
+    changed = [e for e in st.events() if e["kind"] == "dns_changed"]
+    assert dns.stored(st.evidence(did), "baseline") == baseline
+    if via and via.strip():
+        cur = dns.stored(st.evidence(did))
+        assert cur["via"] == via  # validate without normalizing valid source evidence
+        assert cur["dhcp"] == [ODD[0]]
+        assert len(changed) == 1
+    else:
+        assert [e for e in st.evidence(did) if e["source"] == "dns"] == previous
+        assert not changed
+
+
 @pytest.mark.parametrize(
     "lease",
     [
