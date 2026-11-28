@@ -405,7 +405,9 @@ def _sensor_dns_pass(store, net) -> None:
     ):
         return
     gw = _dns_gateway(store, net["ctx"])
-    if gw is not None:
+    # A sensor may read its lease even when ARP misses a replaced gateway. Do not attach
+    # that observation to a stale stored gateway solely because the address was reused.
+    if gw is not None and net.get("neigh", {}).get(gw["ip"]) == gw["mac"]:
         dns.record(store, gw["id"], dhcp=got["servers"], via=got["via"], upstream=None)
 
 

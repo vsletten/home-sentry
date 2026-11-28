@@ -590,12 +590,20 @@ def test_sensor_dns_selects_newest_gateway_on_exact_network(monkeypatch):
 
     wrote = []
     monkeypatch.setattr(dns, "record", lambda store, did, **kw: wrote.append((did, kw)))
-    net = {"ctx": {"gateway": GW, "cidr": CIDR}, "dns": {"servers": [GW], "via": "remote"}}
+    net = {
+        "ctx": {"gateway": GW, "cidr": CIDR},
+        "neigh": {GW: "new"},
+        "dns": {"servers": [GW], "via": "remote"},
+    }
     scan._sensor_dns_pass(St(), net)
     assert wrote == [(2, {"dhcp": [GW], "via": "remote", "upstream": None})]
     # No matching gateway (including a missing network) means no speculative attribution.
     for ctx in ({"gateway": GW, "cidr": "10.97.0.0/24"}, {"gateway": GW}, {}):
         scan._sensor_dns_pass(St(), dict(net, ctx=ctx))
+    assert len(wrote) == 1
+    # A missed/replaced gateway must not inherit a lease on the stale stored device.
+    scan._sensor_dns_pass(St(), dict(net, neigh={}))
+    scan._sensor_dns_pass(St(), dict(net, neigh={GW: "replacement"}))
     assert len(wrote) == 1
 
 
