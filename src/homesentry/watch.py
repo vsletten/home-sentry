@@ -108,7 +108,8 @@ def snapshot(store: Store) -> dict[str, Any]:
         for e in ev:
             if e["source"] == "dns" and e["key"] == "servers":
                 cur = json.loads(e["value"])
-                snap["dns"][did] = {k: cur.get(k) or [] for k in ("dhcp", "upstream")}
+                if not cur.get("network") or cur["network"] == d.get("network"):
+                    snap["dns"][did] = {k: cur.get(k) or [] for k in ("dhcp", "upstream")}
     for f in store.findings():
         snap["findings"][f"{f['device_id']}|{finding_key(f)}"] = {
             "device_id": f["device_id"],

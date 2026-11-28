@@ -84,7 +84,9 @@ collected, and gateway config never reaches the LLM. `homesentry gateway` prints
 gateway hands every device a DNS server the attacker runs, and nothing else looks different.
 So every scan records, on the gateway's device record, the DNS servers DHCP handed this
 machine (Linux: `nmcli`'s DHCP option, then `resolvectl`, then `/etc/resolv.conf`; macOS:
-`ipconfig getpacket`, the DHCP ACK itself, then `scutil --dns`) and, when the gateway reader
+`ipconfig getpacket` and `getv6packet`, the DHCPv4/v6 packets, plus IPv6 from `scutil --dns`
+entries bound to that interface for RA resolvers; fallback OS config never borrows another
+interface's servers, and secondary LANs never use a global resolver) and, when the gateway reader
 ran, the servers the gateway forwards to. The first sight is the baseline. A change is a
 timeline event (high if the new set has an address HomeSentry doesn't recognize, medium
 otherwise); a set that differs from the baseline is a *medium* finding, and an unrecognized
@@ -97,6 +99,13 @@ Quad9, OpenDNS, NextDNS, AdGuard, Control D, Mullvad, the big US ISPs...); a pri
 address outside your LAN (say, a Pi-hole on another VLAN) is unrecognized until you accept it. Accepting a DNS
 finding means "I changed it": the current set becomes the new baseline, and the finding's
 title carries a fingerprint of the set, so accepting one change never silences the next.
+Undo accept only removes the risk acceptance; it does not restore the old DNS baseline.
+One device row represents one MAC and retains its last-seen network. When gateway MACs are
+shared across LANs, DNS watch deliberately skips (and logs) contexts without a matching
+gateway row; only the retained LAN gets DNS evidence, never a mixture of two LANs' baselines.
+The evidence/baseline pair is pinned to that first watched LAN: if the retained device
+network later changes, the other LAN is still skipped, and pinned evidence is not assessed
+or diffed against it. Existing unbound v9 evidence binds on its next successful collection.
 Addresses stay out of event and finding titles (those reach push alerts and the LLM); the
 device page shows them. `homesentry doctor` shows what the sensor reads on this machine.
 The playbook's last step is the one that makes the gateway irrelevant: encrypted DNS
@@ -129,7 +138,7 @@ pure parsers that are tested on every OS. The rest is the same Python everywhere
 | mDNS | python-zeroconf, shares UDP 5353 with avahi / mDNSResponder | avahi only as fallback |
 | Ports | `portscan.py`: asyncio connects + read-only protocol probes | see below |
 | MAC vendors | bundled IEEE MA-L table (`scripts/build_oui.py`) | same names on every OS |
-| DNS lease | Linux `nmcli` → `resolvectl` → `/etc/resolv.conf`; macOS `ipconfig getpacket` → `scutil --dns` | the DHCP option itself where the OS exposes it |
+| DNS lease | Linux `nmcli` → `resolvectl` → `/etc/resolv.conf`; macOS `ipconfig getpacket` + `getv6packet` + interface-scoped IPv6 `scutil --dns` (RA); scoped OS config fallback | DHCPv4/v6 options where exposed; OS-configured supplements labelled separately |
 
 **The port scanner** connects to ~140 home-relevant TCP ports (a superset of the classic
 top-100), at most 12 at a time per host (a 2007 set-top box drops ports at 24), and retries

@@ -27,6 +27,7 @@ form.inline{display:flex;gap:6px;margin-top:6px}form.inline input{flex:1}
     <h1 style="margin:0 0 4px;font-size:24px">Your security plan</h1>
     <p class="mute" style="margin:0 0 10px">Ranked by how much safer each action makes the house per minute of effort.
       Do the top few and watch the score move: the next scan verifies the fix. Nothing here changes a device for you.</p>
+    <p class="small mute">Accepting a DNS finding re-baselines the current resolver set. Undo accept removes the acceptance only; it does not restore the old DNS baseline.</p>
     {% if plan.projected %}
     <div class="ladder" title="Score after doing the top N actions">
       <div class="rung now"><i style="height:{{ (plan.score * 0.7)|int + 4 }}px"></i>now {{ plan.score }}</div>

@@ -310,6 +310,9 @@ def test_secondary_lan_reads_only_its_own_interface(monkeypatch):
     )
 
     class St:
+        def evidence(self, did):
+            return []
+
         def devices(self):
             return [
                 {"id": 1, "ip": GW, "mac": "m", "network": CIDR},
@@ -522,6 +525,9 @@ def test_sensor_dns_baseline_change_and_unread_lease(house, monkeypatch, ingesti
         return [fut]
 
     monkeypatch.setattr(sensors, "start", pending)
+    did = st.upsert_seen("00:11:22:00:00:01", GW, None, "TestCo", network=CIDR)
+    upstream = ["75.75.75.75"]
+    dns.record(st, did, dhcp=None, via=None, upstream=upstream, network=CIDR)
 
     def ingest():
         if ingestion == "manual":
@@ -531,8 +537,14 @@ def test_sensor_dns_baseline_change_and_unread_lease(house, monkeypatch, ingesti
     ingest()
     gw = next(d for d in st.devices() if d["ip"] == GW and d["network"] == CIDR)
     did = gw["id"]
-    assert dns.stored(st.evidence(did), "baseline") == {"dhcp": [GW]}
-    assert dns.stored(st.evidence(did)) == {"dhcp": [GW], "upstream": [], "via": "dhcp (ipconfig)"}
+    baseline = {"dhcp": [GW], "upstream": upstream}
+    assert dns.stored(st.evidence(did), "baseline") == baseline
+    assert dns.stored(st.evidence(did)) == {
+        "dhcp": [GW],
+        "upstream": upstream,
+        "via": "dhcp (ipconfig)",
+        "network": CIDR,
+    }
     assert not [e for e in st.events() if e["kind"] == "dns_changed"]
 
     lease["servers"] = [ODD[0]]
@@ -541,7 +553,8 @@ def test_sensor_dns_baseline_change_and_unread_lease(house, monkeypatch, ingesti
     assert len(changed) == 1 and changed[0]["device_id"] == did
     assert changed[0]["severity"] == "high"
     assert any("DNS points at an unrecognized" in f["title"] for f in st.findings(did))
-    assert dns.stored(st.evidence(did), "baseline") == {"dhcp": [GW]}
+    assert dns.stored(st.evidence(did), "baseline") == baseline
+    assert dns.stored(st.evidence(did))["upstream"] == upstream
     previous = [e for e in st.evidence(did) if e["source"] == "dns"]
 
     net["dns"] = None  # a failed remote read is not an empty resolver set
@@ -563,6 +576,10 @@ def test_sensor_dns_baseline_change_and_unread_lease(house, monkeypatch, ingesti
         {"servers": GW, "via": "x"},
         {"servers": [None], "via": "x"},
         {"servers": [GW], "via": {}},
+        {"servers": [], "via": "x"},
+        {"servers": ["not-an-ip"], "via": "x"},
+        {"servers": [GW], "via": "x", "lease_servers": GW},
+        {"servers": [GW], "via": "x", "lease_servers": [None]},
     ],
 )
 def test_sensor_dns_ignores_malformed_lease(house, monkeypatch, lease):
@@ -572,14 +589,23 @@ def test_sensor_dns_ignores_malformed_lease(house, monkeypatch, lease):
     did = st.upsert_seen("00:11:22:00:00:01", GW, None, "TestCo", network=CIDR)
     dns.record(st, did, dhcp=[GW], via="dhcp (ipconfig)", upstream=None)
     previous = st.evidence(did)
-    scan._sensor_dns_pass(st, {"ctx": {"gateway": GW, "cidr": CIDR}, "dns": lease})
+    logs = []
+    scan._sensor_dns_pass(
+        st,
+        {"ctx": {"gateway": GW, "cidr": CIDR}, "neigh": {GW: "00:11:22:00:00:01"}, "dns": lease},
+        logs.append,
+    )
     assert st.evidence(did) == previous
+    assert any("keeping previous evidence" in msg for msg in logs)
 
 
 def test_sensor_dns_selects_newest_gateway_on_exact_network(monkeypatch):
     from homesentry import scan
 
     class St:
+        def evidence(self, did):
+            return []
+
         def devices(self):
             return [
                 {"id": 1, "ip": GW, "mac": "old", "network": CIDR, "last_seen": 1},
@@ -596,7 +622,18 @@ def test_sensor_dns_selects_newest_gateway_on_exact_network(monkeypatch):
         "dns": {"servers": [GW], "via": "remote"},
     }
     scan._sensor_dns_pass(St(), net)
-    assert wrote == [(2, {"dhcp": [GW], "via": "remote", "upstream": None})]
+    assert wrote == [
+        (
+            2,
+            {
+                "dhcp": [GW],
+                "via": "remote",
+                "upstream": None,
+                "lease_servers": None,
+                "network": CIDR,
+            },
+        )
+    ]
     # No matching gateway (including a missing network) means no speculative attribution.
     for ctx in ({"gateway": GW, "cidr": "10.97.0.0/24"}, {"gateway": GW}, {}):
         scan._sensor_dns_pass(St(), dict(net, ctx=ctx))
@@ -605,6 +642,38 @@ def test_sensor_dns_selects_newest_gateway_on_exact_network(monkeypatch):
     scan._sensor_dns_pass(St(), dict(net, neigh={}))
     scan._sensor_dns_pass(St(), dict(net, neigh={GW: "replacement"}))
     assert len(wrote) == 1
+
+
+def test_sensor_dns_preserves_mixed_lease_attribution_and_network_pin(house):
+    from homesentry import scan
+
+    st, _ = house
+    mac = "00:11:22:00:00:01"
+    did = st.upsert_seen(mac, GW, None, "TestCo", network=CIDR)
+    net = {
+        "ctx": {"gateway": GW, "cidr": CIDR},
+        "neigh": {GW: mac},
+        "dns": {
+            "servers": [ODD[0], "2001:4860:4860::8888"],
+            "via": "ipconfig + scutil (interface)",
+            "lease_servers": [ODD[0]],
+        },
+    }
+    scan._sensor_dns_pass(st, net)
+    ev = st.evidence(did)
+    cur = dns.stored(ev)
+    assert cur["lease_servers"] == [ODD[0]] and cur["network"] == CIDR
+    assert dns.findings(cur, dns.stored(ev, "baseline"), GW, CIDR)[0]["severity"] == "high"
+    # A same-MAC sighting moves its current network; the DNS evidence must stay pinned.
+    other = "10.98.0.0/24"
+    st.upsert_seen(mac, GW, None, "TestCo", network=other)
+    logs = []
+    scan._sensor_dns_pass(st, dict(net, ctx={"gateway": GW, "cidr": other}), logs.append)
+    assert st.evidence(did) == ev
+    assert any("pinned to another LAN" in msg for msg in logs)
+    # The local pass honors the same pin when the sensor established it first.
+    scan._dns_pass(st, {"gateway": GW, "cidr": other}, None, logs.append)
+    assert st.evidence(did) == ev
 
 
 def test_ask_scrubber_redacts_compressed_ipv6():
