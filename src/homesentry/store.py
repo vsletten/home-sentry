@@ -59,7 +59,8 @@ CREATE TABLE IF NOT EXISTS ask_turns(
 
 IDENTITY_FIELDS = ("label", "device_type", "make", "model", "firmware", "notes")
 # The device columns a threat assessment depends on (threat.assess_device): a change to any
-# of them invalidates an in-flight assessment. last_seen/online churn every scan and do not.
+# of them invalidates an in-flight assessment. assess_device reads only these (model, firmware
+# and label never change a finding); last_seen/online churn every scan and do not count.
 ASSESSED_FIELDS = ("device_type", "make", "ip", "network", "retired")
 
 

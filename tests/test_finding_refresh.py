@@ -78,6 +78,30 @@ def test_dns_accept_leaves_no_obsolete_baseline_finding(tmp_path, monkeypatch, o
     assert (did, key) in owner.accepted()
 
 
+def test_retried_click_clears_finding_after_interrupted_refresh(
+    tmp_path, monkeypatch, offline_intel
+):
+    store = Store(tmp_path / "inventory.db")
+    did = _router(store, ports=())
+    for servers in (["1.1.1.1"], ["8.8.8.8"]):
+        dns.record(store, did, servers, "dhcp", None, network=CIDR, gateway=GW)
+    threat.run(store, log=lambda _: None)
+    (old,) = store.findings(did)
+    key = finding_key(old)
+    owner = Store(tmp_path / "inventory.db")
+    client = _client(tmp_path, monkeypatch, owner)
+    refresh = dns.refresh_findings
+    monkeypatch.setattr(dns, "refresh_findings", lambda *a: (_ for _ in ()).throw(OSError))
+    with pytest.raises(OSError):  # the request dies after the baseline move committed
+        client.post(f"/device/{did}/accept", data={"fkey": key})
+    assert store.findings(did) == [old] and (did, key) not in owner.accepted()
+    monkeypatch.setattr(dns, "refresh_findings", refresh)
+    r = client.post(f"/device/{did}/accept", data={"fkey": key}, follow_redirects=False)
+    assert r.status_code == 303
+    assert store.findings(did) == []  # the retry clears it: its set is the baseline now
+    assert (did, key) not in owner.accepted()  # nothing left to accept, nothing blessed
+
+
 def test_accepting_unrecognized_resolver_keeps_its_finding(tmp_path, monkeypatch, offline_intel):
     store = Store(tmp_path / "inventory.db")
     did = _router(store, ports=())
