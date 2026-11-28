@@ -144,6 +144,7 @@ def ingest_probe(store: Store, probe: dict[str, Any], sensor: str, log=print) ->
                 continue
             nets.append(_apply_network(store, net, {}, entries, log, sensor_macs=own))
             _sensor_dns_pass(store, net)
+            local.add(net["ctx"]["cidr"])
         store.mark_presence(started, networks=[n["cidr"] for n in nets])
         threat.run(store, log=log)
         events = watch.diff(before, watch.snapshot(store), ports_scanned=False)
@@ -396,7 +397,12 @@ def _sensor_dns_pass(store, net) -> None:
     from . import dns
 
     got = net.get("dns")
-    if got is None:
+    if (
+        not isinstance(got, dict)
+        or not isinstance(got.get("servers"), list)
+        or not all(isinstance(ip, str) for ip in got["servers"])
+        or not isinstance(got.get("via"), str)
+    ):
         return
     gw = _dns_gateway(store, net["ctx"])
     if gw is not None:

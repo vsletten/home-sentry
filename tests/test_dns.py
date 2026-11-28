@@ -512,7 +512,9 @@ def test_sensor_dns_baseline_change_and_unread_lease(house, monkeypatch, ingesti
         "hosts": {GW: {"mac": "00:11:22:00:00:01"}},
         "dns": lease,
     }
-    probe = {"networks": [net]}
+    # A second interface on the same LAN must not overwrite its authoritative first view.
+    duplicate = dict(net, iface="en1", dns={"servers": ["1.1.1.1"], "via": "scutil"})
+    probe = {"networks": [net, duplicate]}
 
     def pending(**kwargs):
         fut = Future()
@@ -549,6 +551,29 @@ def test_sensor_dns_baseline_change_and_unread_lease(house, monkeypatch, ingesti
     ingest()
     assert [e for e in st.evidence(did) if e["source"] == "dns"] == previous
     assert len([e for e in st.events() if e["kind"] == "dns_changed"]) == 1
+
+
+@pytest.mark.parametrize(
+    "lease",
+    [
+        False,
+        [],
+        {},
+        {"servers": [GW]},
+        {"servers": GW, "via": "x"},
+        {"servers": [None], "via": "x"},
+        {"servers": [GW], "via": {}},
+    ],
+)
+def test_sensor_dns_ignores_malformed_lease(house, monkeypatch, lease):
+    from homesentry import scan
+
+    st, _ = house
+    did = st.upsert_seen("00:11:22:00:00:01", GW, None, "TestCo", network=CIDR)
+    dns.record(st, did, dhcp=[GW], via="dhcp (ipconfig)", upstream=None)
+    previous = st.evidence(did)
+    scan._sensor_dns_pass(st, {"ctx": {"gateway": GW, "cidr": CIDR}, "dns": lease})
+    assert st.evidence(did) == previous
 
 
 def test_sensor_dns_selects_newest_gateway_on_exact_network(monkeypatch):
