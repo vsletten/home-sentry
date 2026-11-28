@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import time
 from typing import Any
 
@@ -136,7 +137,7 @@ def ingest_probe(store: Store, probe: dict[str, Any], sensor: str, log=print) ->
         local_scope_known = True
         try:
             local = {c["cidr"] for c in discover.lan_contexts()}
-        except RuntimeError:
+        except (RuntimeError, OSError):
             local_scope_known = False
             local = set()
             log("dns: local network scope is unknown; keeping previous sensor DNS evidence")
@@ -403,6 +404,14 @@ def _sensor_dns_pass(store, net, log=print) -> None:
     got = net.get("dns")
     if got is None:
         return
+    cidr = net["ctx"].get("cidr")
+    try:
+        if not isinstance(cidr, str) or "/" not in cidr:
+            raise ValueError("missing CIDR")
+        ipaddress.ip_network(cidr)
+    except ValueError:
+        log("dns: ignoring sensor DNS without a valid network CIDR; keeping previous evidence")
+        return
     if (
         not isinstance(got, dict)
         or not isinstance(got.get("servers"), list)
@@ -414,6 +423,7 @@ def _sensor_dns_pass(store, net, log=print) -> None:
             and (
                 not isinstance(got["lease_servers"], list)
                 or not all(isinstance(ip, str) for ip in got["lease_servers"])
+                or any(not dns._clean([ip]) for ip in got["lease_servers"])
             )
         )
     ):
@@ -426,7 +436,6 @@ def _sensor_dns_pass(store, net, log=print) -> None:
     # A sensor may read its lease even when ARP misses a replaced gateway. Do not attach
     # that observation to a stale stored gateway solely because the address was reused.
     if gw is not None and net.get("neigh", {}).get(gw["ip"]) == gw["mac"]:
-        cidr = net["ctx"]["cidr"]
         prior = dns.stored(store.evidence(gw["id"])) or {}
         if prior.get("network") and prior["network"] != cidr:
             log(f"dns: skipping {cidr}: shared gateway DNS is pinned to another LAN")
