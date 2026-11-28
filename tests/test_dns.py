@@ -310,6 +310,9 @@ def test_secondary_lan_reads_only_its_own_interface(monkeypatch):
     )
 
     class St:
+        def evidence(self, did):
+            return []
+
         def devices(self):
             return [
                 {"id": 1, "ip": GW, "mac": "m", "network": CIDR},

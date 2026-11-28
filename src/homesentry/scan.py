@@ -377,7 +377,9 @@ def _dns_pass(store, ctx, upstream, log, primary: bool = True) -> dict[str, Any]
     """Record which DNS servers this LAN is told to use (DHCP) and, when the gateway was
     read this scan, which ones the gateway forwards to. Both live on the gateway's device
     record; the first sight is the baseline, changes become events and findings. A
-    secondary LAN reads only its own interface's lease, never the machine-wide config."""
+    secondary LAN reads only its own interface's lease, never the machine-wide config.
+    One MAC has one device/current network: if shared by LANs, only the retained network
+    gets DNS evidence. Skip the others rather than overwrite its baseline with another LAN."""
     from . import dns
 
     if not ctx or not ctx.get("gateway"):
@@ -393,6 +395,14 @@ def _dns_pass(store, ctx, upstream, log, primary: bool = True) -> dict[str, Any]
     # so its gateway carries this CIDR; a record without one is never guessed at.
     gw = next((d for d in gws if d.get("network") == ctx.get("cidr")), None)
     if gw is None:
+        log(
+            f"dns: skipping {ctx.get('cidr')}: no gateway device matching this LAN; "
+            "a shared gateway MAC is watched only on its retained network"
+        )
+        return None
+    prior = dns.stored(store.evidence(gw["id"])) or {}
+    if prior.get("network") and prior["network"] != ctx.get("cidr"):
+        log(f"dns: skipping {ctx.get('cidr')}: shared gateway DNS is pinned to another LAN")
         return None
     got = dns.collect(ctx, global_ok=primary)
     if got is None and upstream is None:
@@ -405,6 +415,8 @@ def _dns_pass(store, ctx, upstream, log, primary: bool = True) -> dict[str, Any]
         dhcp=got["servers"] if got else None,
         via=got["via"] if got else None,
         upstream=upstream,
+        lease_servers=got.get("lease_servers") if got else None,
+        network=ctx.get("cidr"),
     )
     said = dns.describe(cur["dhcp"], ctx["gateway"], ctx["cidr"])
     up = dns.describe(cur["upstream"], ctx["gateway"], ctx["cidr"]) if cur["upstream"] else None
