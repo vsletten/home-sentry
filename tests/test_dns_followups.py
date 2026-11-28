@@ -97,7 +97,7 @@ def test_macos_v6_only_and_scoped_fallback(monkeypatch):
     )
 
 
-def test_shared_gateway_mac_skips_nonretained_lan(tmp_path, monkeypatch):
+def test_shared_gateway_mac_keeps_one_record_per_lan(tmp_path, monkeypatch):
     st = Store(tmp_path / "t.db")
     mac = "00:11:22:00:00:01"
     first = {"gateway": "10.99.0.1", "cidr": "10.99.0.0/24", "iface": "eth0"}
@@ -121,21 +121,34 @@ def test_shared_gateway_mac_skips_nonretained_lan(tmp_path, monkeypatch):
         "via": "x",
         "network": second["cidr"],
     }
-    # The pinned evidence pair must never be repurposed if sightings later retain another LAN.
+    # The pinned evidence pair is never repurposed when sightings later retain another LAN:
+    # that LAN gets its own pair, and both stay watched whatever the device's network is.
     before = st.evidence(did)
+    pinned = {(e["key"], e["value"]) for e in before if e["source"] == "dns"}
     st.upsert_seen(mac, first["gateway"], None, "V", network=first["cidr"])
-    assert scan._dns_pass(st, first, ["8.8.8.8"], logs.append) is None
-    assert st.evidence(did) == before
-    assert calls == [("eth1", False)]
-    assert did not in watch.snapshot(st)["dns"]
-    assert (
-        dns.findings(dns.stored(before), {"dhcp": ["9.9.9.9"]}, first["gateway"], first["cidr"])
-        == []
-    )
+    assert scan._dns_pass(st, first, ["8.8.8.8"], logs.append)
+    assert calls == [("eth1", False), ("eth0", True)]
+    ev = st.evidence(did)
+    assert pinned <= {(e["key"], e["value"]) for e in ev if e["source"] == "dns"}
+    assert dns.stored(ev, f"servers@{first['cidr']}") == {
+        "dhcp": [first["gateway"]],
+        "upstream": ["8.8.8.8"],
+        "via": "x",
+        "network": first["cidr"],
+    }
+    snap = watch.snapshot(st)["dns"]
+    assert {(v["device_id"], v["network"]) for v in snap.values()} == {
+        (did, first["cidr"]),
+        (did, second["cidr"]),
+    }
     # Returning to the pinned LAN reuses its own unchanged baseline, not the other LAN's.
     st.upsert_seen(mac, second["gateway"], None, "V", network=second["cidr"])
     assert scan._dns_pass(st, second, None, logs.append, primary=False)
     assert dns.stored(st.evidence(did), "baseline") == {"dhcp": [second["gateway"]]}
+    assert dns.stored(st.evidence(did), f"baseline@{first['cidr']}") == {
+        "dhcp": [first["gateway"]],
+        "upstream": ["8.8.8.8"],
+    }
 
 
 def test_dns_acceptance_does_not_hide_same_set_household_escalation(tmp_path):

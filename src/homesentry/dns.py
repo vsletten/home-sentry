@@ -161,11 +161,14 @@ def describe(ips: list[str], gateway: str | None = None, cidr: str | None = None
     return " + ".join(f"{n} ({c})" if c > 1 else n for n, c in counts.items())
 
 
-def fingerprint(dhcp: list[str], upstream: list[str] | None = None) -> str:
+def fingerprint(dhcp: list[str], upstream: list[str] | None = None, lan: str | None = None) -> str:
     """Short stable id of the whole resolver state (each part as a set, kept apart), for
     finding titles: accepting one state never accepts the next one, and the title still
-    carries no address."""
+    carries no address. `lan` keeps a per-LAN record's findings apart from the same set on
+    another LAN of the same device (left out for the device's own record: unchanged ids)."""
     parts = "|".join(",".join(sorted(set(p))) for p in (dhcp, upstream or []))
+    if lan:
+        parts += f"|{lan}"
     # 48 bits: an accept is keyed on this, so two states must not plausibly share it
     return hashlib.sha256(parts.encode()).hexdigest()[:12]
 
@@ -299,7 +302,63 @@ def collect(ctx: dict[str, str], run=None, global_ok: bool = True) -> dict[str, 
 
 
 # ---- storage on the gateway's device record -----------------------------------------------
+# One device can be the gateway of several LANs: a router folded (sensors.same_box) with the
+# inner network it routes, or one MAC seen on two LANs. Its first LAN keeps the plain
+# "servers"/"baseline" keys (pinned with "network"); every other LAN gets its own pair,
+# "servers@<cidr>"/"baseline@<cidr>", so no LAN ever overwrites another LAN's baseline.
 SOURCE = "dns"
+
+
+def slot(network: str | None) -> str:
+    """Key suffix of one LAN's own record pair on a device ('' = the device's first one)."""
+    return f"@{network}" if network else ""
+
+
+def records(
+    evidence: list[dict[str, Any]],
+    device_ip: str | None = None,
+    device_network: str | None = None,
+) -> list[dict[str, Any]]:
+    """Every LAN's DNS record on one device, each with the LAN it belongs to (its pin; an
+    unpinned old record belongs to the device's own network) and that LAN's gateway
+    address (stored when it is not the device's own address, e.g. a folded router)."""
+    out = []
+    for e in evidence:
+        key = e["key"]
+        if e["source"] != SOURCE or key.split("@", 1)[0] != "servers":
+            continue
+        suffix = key[len("servers") :]
+        try:
+            cur = json.loads(e["value"])
+        except ValueError:
+            continue
+        if not isinstance(cur, dict) or (suffix and cur.get("network") != suffix[1:]):
+            continue  # a per-LAN record always names its own LAN
+        out.append(
+            {
+                "suffix": suffix,
+                "network": cur.get("network") or device_network,
+                "gateway": cur.get("gateway") or device_ip,
+                "cur": cur,
+                "base": stored(evidence, "baseline" + suffix),
+            }
+        )
+    return out
+
+
+def device_findings(
+    evidence: list[dict[str, Any]], device_ip: str | None, device_network: str | None
+) -> list[dict[str, Any]]:
+    """The DNS findings of every LAN this device is the gateway of, each judged against its
+    own LAN and gateway. A LAN other than the device's current one is named in the detail."""
+    out = []
+    for r in records(evidence, device_ip, device_network):
+        for f in findings(r["cur"], r["base"], r["gateway"], r["network"], lan=bool(r["suffix"])):
+            if r["network"] and r["network"] != device_network:
+                f["detail"] = f"On the {r['network']} network: " + f["detail"]
+            f["data"]["network"] = r["network"]
+            out.append(f)
+    return out
 
 
 def stored(evidence: list[dict[str, Any]], key: str = "servers") -> dict[str, Any] | None:
@@ -320,18 +379,29 @@ def record(
     upstream: list[str] | None,
     lease_servers: list[str] | None = None,
     network: str | None = None,
+    gateway: str | None = None,
 ) -> dict[str, Any]:
     """Store what we saw this scan. A part we could not read this time (no gateway read,
     nmcli missing) keeps its previous value: 'unknown right now' is not 'changed'.
     The first sight of each part becomes its baseline. One transaction (Store.update_evidence):
-    the set and its baseline are replaced together or not at all."""
+    the set and its baseline are replaced together or not at all. With `network`, the
+    record is that LAN's own: the device's first record if it is unpinned or pinned to
+    this LAN, else this LAN's own pair (see slot()). `gateway` is this LAN's gateway
+    address when it is not the device's own (a folded router's inner side)."""
     cur: dict[str, Any] = {}
     # one spelling per address, so a reformatted list is never a "change"
     dhcp = _clean(dhcp) if dhcp is not None else None
     upstream = _clean(upstream) if upstream is not None else None
 
     def update(ev: list[dict[str, Any]]) -> dict[str, str] | None:
-        prev = stored(ev) or {}
+        first = stored(ev) or {}
+        suffix = ""
+        if network and (
+            stored(ev, "servers" + slot(network)) is not None
+            or (first.get("network") and first["network"] != network)
+        ):
+            suffix = slot(network)  # another LAN of the same device: its own pair
+        prev = stored(ev, "servers" + suffix) or {}
         if prev.get("network") and network != prev["network"]:
             cur.update(prev)
             return None  # a shared MAC never repurposes its pinned evidence/baseline pair
@@ -342,21 +412,23 @@ def record(
         )
         if network:
             cur["network"] = network
+        if gateway or prev.get("gateway"):
+            cur["gateway"] = gateway or prev["gateway"]
         # A mixed macOS list retains which addresses really came from a lease, so adding
         # an OS-configured IPv6 resolver cannot downgrade an unrecognized DHCP resolver.
         if dhcp is None and "lease_servers" in prev:
             cur["lease_servers"] = prev["lease_servers"]
         elif dhcp is not None and lease_servers is not None:
             cur["lease_servers"] = [ip for ip in _clean(lease_servers) if ip in dhcp]
-        base = stored(ev, "baseline") or {}
+        base = stored(ev, "baseline" + suffix) or {}
         nb = dict(base)
         if not nb.get("dhcp") and cur["dhcp"]:
             nb["dhcp"] = cur["dhcp"]
         if not nb.get("upstream") and cur["upstream"]:
             nb["upstream"] = cur["upstream"]
-        out = {"servers": json.dumps(cur)}
+        out = {"servers" + suffix: json.dumps(cur)}
         if nb != base:
-            out["baseline"] = json.dumps(nb)
+            out["baseline" + suffix] = json.dumps(nb)
         return out
 
     store.update_evidence(device_id, SOURCE, update)
@@ -373,19 +445,28 @@ def rebaseline(
     """The owner accepted the current set: it is the new normal. With `fkey`, only if that
     accepted finding is still the one the stored set raises: a scan that stored a newer set
     after the owner's page was drawn must not have that unseen set blessed by the click.
-    Checked and written in one transaction. Returns whether the baseline moved."""
+    The LAN whose record raises `fkey` is the one re-baselined (a device can hold several,
+    see slot()); without `fkey`, the device's first record. `gateway`/`cidr` are the
+    device's own address and network. Checked and written in one transaction. Returns
+    whether the baseline moved."""
     from .watch import finding_key  # watch imports this module
 
     def update(ev: list[dict[str, Any]]) -> dict[str, str] | None:
-        cur = stored(ev)
-        if not cur:
+        target = None
+        for r in records(ev, gateway, cidr):
+            if fkey is None:
+                if not r["suffix"]:
+                    target = r
+                    break
+                continue
+            now = findings(r["cur"], r["base"], r["gateway"], r["network"], lan=bool(r["suffix"]))
+            if fkey in {finding_key(f) for f in now}:
+                target = r
+                break
+        if target is None or not target["cur"]:
             return None
-        if fkey is not None:
-            now = findings(cur, stored(ev, "baseline"), gateway, cidr)
-            if fkey not in {finding_key(f) for f in now}:
-                return None
-        parts = {k: v for k in ("dhcp", "upstream") if (v := cur.get(k))}
-        return {"baseline": json.dumps(parts)}
+        parts = {k: v for k in ("dhcp", "upstream") if (v := target["cur"].get(k))}
+        return {"baseline" + target["suffix"]: json.dumps(parts)}
 
     return store.update_evidence(device_id, SOURCE, update) is not None
 
@@ -411,10 +492,13 @@ def findings(
     base: dict[str, Any] | None,
     gateway: str | None,
     cidr: str | None,
+    lan: bool = False,
 ) -> list[dict[str, Any]]:
+    """Findings of one LAN's record. `lan`: a per-LAN record (its set ids carry the LAN)."""
     if not cur or (cur.get("network") and cur["network"] != cidr):
         return []
     dhcp, up = cur.get("dhcp") or [], cur.get("upstream") or []
+    set_id = fingerprint(dhcp, up, cidr if lan else None)
     via = cur.get("via") or "this machine"
     # nmcli/ipconfig read the DHCP lease itself; resolvectl/resolv.conf/scutil read what this
     # machine ended up configured with, which may be its own setting or a VPN's
@@ -452,9 +536,7 @@ def findings(
                 # one machine's own config is worth a look, not an alarm
                 "severity": "high" if household else "medium",
                 "kind": "config",
-                "title": (
-                    f"DNS points at an unrecognized resolver (set {fingerprint(dhcp, up)}; {scope})"
-                ),
+                "title": (f"DNS points at an unrecognized resolver (set {set_id}; {scope})"),
                 "detail": (
                     f"{where} HomeSentry doesn't recognize "
                     f"{'them' if len(unknown) != 1 else 'it'}: not your gateway, not a device "
@@ -476,7 +558,7 @@ def findings(
             }
         ]
     if base and (parts := changed(cur, base)):
-        fp = fingerprint(dhcp, up)
+        fp = set_id
         what = " and ".join(
             {"dhcp": "what DHCP hands out", "upstream": "where the gateway forwards"}[p]
             for p in parts

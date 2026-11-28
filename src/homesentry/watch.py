@@ -105,11 +105,16 @@ def snapshot(store: Store) -> dict[str, Any]:
         snap["port_scanned"][did] = any(
             e["source"] == "ports" and e["key"] == "scanned" for e in ev
         )
-        for e in ev:
-            if e["source"] == "dns" and e["key"] == "servers":
-                cur = json.loads(e["value"])
-                if not cur.get("network") or cur["network"] == d.get("network"):
-                    snap["dns"][did] = {k: cur.get(k) or [] for k in ("dhcp", "upstream")}
+        # one entry per LAN this device is the gateway of, each judged on its own LAN (so a
+        # device whose current network moves keeps every LAN's record watched)
+        for r in dns.records(ev, d.get("ip"), d.get("network")):
+            snap["dns"][f"{did}{r['suffix']}"] = {
+                k: r["cur"].get(k) or [] for k in ("dhcp", "upstream")
+            } | {
+                "device_id": did,
+                "network": r["network"],
+                "gateway": r["gateway"],
+            }
     for f in store.findings():
         snap["findings"][f"{f['device_id']}|{finding_key(f)}"] = {
             "device_id": f["device_id"],
@@ -234,8 +239,9 @@ def diff(before: dict[str, Any], after: dict[str, Any], ports_scanned: bool) -> 
 
     # DNS resolvers: the gateway telling the house to ask someone new is the signature of a
     # hijacked router. First sight is the baseline; "unknown this scan" is kept, not diffed.
-    for did, a in after.get("dns", {}).items():
-        b = (before.get("dns") or {}).get(did)
+    for slot_id, a in after.get("dns", {}).items():
+        b = (before.get("dns") or {}).get(slot_id)
+        did = a.get("device_id", slot_id)
         dev = adev.get(did) or {}
         if not b or dev.get("retired"):
             continue
@@ -246,15 +252,17 @@ def diff(before: dict[str, Any], after: dict[str, Any], ports_scanned: bool) -> 
             old, new = b.get(key) or [], a.get(key) or []
             if not old or not new or set(old) == set(new):
                 continue
-            gw, cidr = dev.get("ip"), dev.get("network")
+            gw, cidr = a.get("gateway") or dev.get("ip"), a.get("network") or dev.get("network")
             risky = bool(dns.unrecognized(new, gw, cidr))
+            other_lan = cidr and cidr != dev.get("network")
             out.append(
                 _ev(
                     "dns_changed",
                     "high" if risky else "medium",
                     title,
                     did,
-                    f"Was {dns.describe(old, gw, cidr)}, now {dns.describe(new, gw, cidr)}. "
+                    (f"On the {cidr} network: " if other_lan else "")
+                    + f"Was {dns.describe(old, gw, cidr)}, now {dns.describe(new, gw, cidr)}. "
                     + (
                         "The new set includes an address HomeSentry doesn't recognize: check "
                         "the gateway's finding before trusting any website."
@@ -265,6 +273,7 @@ def diff(before: dict[str, Any], after: dict[str, Any], ports_scanned: bool) -> 
                     old=old,
                     new=new,
                     which=key,
+                    network=cidr,
                 )
             )
 
