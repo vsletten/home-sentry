@@ -88,10 +88,11 @@ machine (Linux: `nmcli`'s DHCP option, then `resolvectl`, then `/etc/resolv.conf
 ran, the servers the gateway forwards to. The first sight is the baseline. A change is a
 timeline event (high if the new set has an address HomeSentry doesn't recognize, medium
 otherwise); a set that differs from the baseline is a *medium* finding, and an unrecognized
-public resolver is a *high* finding even on the first scan, because a box that was already
+resolver is a *high* finding even on the first scan, because a box that was already
 hijacked when HomeSentry arrived must not become "normal". "Recognized" means your gateway, a
 device on your LAN, Tailscale MagicDNS, or a well-known resolver (Comcast, Cloudflare, Google,
-Quad9, OpenDNS, NextDNS, AdGuard, Control D, Mullvad, the big US ISPs...). Accepting a DNS
+Quad9, OpenDNS, NextDNS, AdGuard, Control D, Mullvad, the big US ISPs...); a private IPv4
+address outside your LAN (say, a Pi-hole on another VLAN) is unrecognized until you accept it. Accepting a DNS
 finding means "I changed it": the current set becomes the new baseline, and the finding's
 title carries a fingerprint of the set, so accepting one change never silences the next.
 Addresses stay out of event and finding titles (those reach push alerts and the LLM); the

@@ -116,14 +116,23 @@ def classify(ip: str, gateway: str | None = None, cidr: str | None = None) -> tu
         return "loopback", "this machine"
     if ip == TAILSCALE_DNS:
         return "tailscale", "Tailscale MagicDNS"
+    net = None
     if cidr:
         try:
-            if a in ipaddress.ip_network(cidr, strict=False):
-                return "lan", "a device on your LAN"
+            net = ipaddress.ip_network(cidr, strict=False)
         except ValueError:
-            pass
-    if (a.version == 4 and netinfo.is_lan_ip(ip)) or (a.version == 6 and a.is_private):
+            net = None
+        if net is not None and a.version == net.version and a in net:
+            return "lan", "a device on your LAN"
+    if a.version == 4 and netinfo.is_lan_ip(ip):
+        if net is not None and net.version == 4:
+            # private, but not this LAN: a hijacked router can route a 10.x resolver down a
+            # tunnel just as well as hand out a public one (a Pi-hole on another VLAN is fine:
+            # accept it once)
+            return "public", "an unrecognized private resolver outside your LAN"
         return "lan", "a private address"
+    if a.version == 6 and a.is_private:
+        return "lan", "a private address"  # ULA (fd00::/8): routers advertise themselves so
     if a.is_link_local:
         return "lan", "a link-local address"
     if name := KNOWN.get(ip):
@@ -157,7 +166,8 @@ def fingerprint(dhcp: list[str], upstream: list[str] | None = None) -> str:
     finding titles: accepting one state never accepts the next one, and the title still
     carries no address."""
     parts = "|".join(",".join(sorted(set(p))) for p in (dhcp, upstream or []))
-    return hashlib.sha1(parts.encode()).hexdigest()[:6]
+    # 48 bits: an accept is keyed on this, so two states must not plausibly share it
+    return hashlib.sha256(parts.encode()).hexdigest()[:12]
 
 
 # ---- parsers (pure; one per OS tool) ----------------------------------------------------
@@ -371,28 +381,39 @@ def findings(
     source = f"DHCP list read via {via}" + (
         "; upstream list from the gateway's WAN status page." if up else "."
     )
-    unknown = unrecognized(dhcp, gateway, cidr) + unrecognized(up, gateway, cidr)
+    u_dhcp, u_up = unrecognized(dhcp, gateway, cidr), unrecognized(up, gateway, cidr)
+    unknown = u_dhcp + [ip for ip in u_up if ip not in u_dhcp]
     if unknown:
-        where = (
-            "DHCP tells every device in the house to resolve names at"
-            if unrecognized(dhcp, gateway, cidr)
-            else "The gateway forwards every DNS query to"
+
+        def n_addr(n: int) -> str:
+            return f"{n} address{'es' if n != 1 else ''}"
+
+        where = " ".join(
+            s
+            for s in (
+                f"DHCP tells every device in the house to resolve names at {n_addr(len(u_dhcp))}."
+                if u_dhcp
+                else "",
+                f"The gateway forwards every DNS query to {n_addr(len(u_up))}." if u_up else "",
+            )
+            if s
         )
-        n = len(unknown)
         return [
             {
                 "severity": "high",
                 "kind": "config",
-                "title": "DNS points at an unrecognized public resolver "
-                f"(set {fingerprint(dhcp, up)})",
+                "title": f"DNS points at an unrecognized resolver (set {fingerprint(dhcp, up)})",
                 "detail": (
-                    f"{where} {n} address{'es' if n != 1 else ''} that {'are' if n != 1 else 'is'} "
-                    "neither your gateway, a device on your LAN, nor a resolver HomeSentry "
-                    "knows (your ISP's, Cloudflare, Google, Quad9, OpenDNS, NextDNS, ...). "
+                    f"{where} HomeSentry doesn't recognize "
+                    f"{'them' if len(unknown) != 1 else 'it'}: not your gateway, not a device "
+                    "on your LAN, not a resolver HomeSentry knows (your ISP's, Cloudflare, "
+                    "Google, Quad9, OpenDNS, NextDNS, ...). "
                     "This is exactly what a DNS-hijacked router looks like: whoever runs that "
                     "resolver decides where 'mybank.com' goes. If you set it yourself, accept "
                     "this finding and it becomes the expected set. "
-                    f"Unrecognized: {', '.join(unknown)}. {source}"
+                    + (f"Unrecognized in DHCP: {', '.join(u_dhcp)}. " if u_dhcp else "")
+                    + (f"Unrecognized upstream: {', '.join(u_up)}. " if u_up else "")
+                    + source
                 ),
                 "data": {"unknown": unknown, "dhcp": dhcp, "upstream": up, "via": via},
             }

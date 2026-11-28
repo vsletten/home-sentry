@@ -5,6 +5,7 @@ timeline event, and the privacy line (no address in a title). Addresses are synt
 from __future__ import annotations
 
 import json
+import sqlite3
 
 import pytest
 
@@ -101,6 +102,16 @@ def test_collect_prefers_the_lease_itself_then_falls_back(monkeypatch):
     got = dns.collect({"iface": "eth0"}, run=linux_run)
     assert got == {"servers": ["10.99.0.1", "2001:558:feed::1"], "via": "resolvectl"}
     assert calls == ["nmcli", "resolvectl"]
+    # the lease itself wins and nothing else is asked
+    calls.clear()
+
+    def lease_run(cmd, timeout=30):
+        calls.append(cmd[0])
+        return {"nmcli": NMCLI, "resolvectl": RESOLVECTL}.get(cmd[0])
+
+    got = dns.collect({"iface": "eth0"}, run=lease_run)
+    assert got["via"] == "dhcp (nmcli)" and got["servers"][:2] == ["10.99.0.1", "75.75.75.75"]
+    assert calls == ["nmcli"]
 
     monkeypatch.setattr(netinfo, "platform", lambda: "darwin")
     got = dns.collect({"iface": "en0"}, run=lambda cmd, timeout=30: IPCONFIG)
@@ -149,8 +160,19 @@ def test_normal_house_has_no_finding_and_unknown_resolver_alarms_on_first_sight(
     hijacked = {"dhcp": [GW], "upstream": ODD, "via": "dhcp (nmcli)"}
     (f,) = dns.findings(hijacked, hijacked, GW, CIDR)  # baseline == current: still flagged
     assert f["severity"] == "high" and f["kind"] == "config"
-    assert f["title"].startswith("DNS points at an unrecognized public resolver (set ")
+    assert f["title"].startswith("DNS points at an unrecognized resolver (set ")
     assert "gateway forwards" in f["detail"] and ODD[0] in f["detail"]
+    assert "DHCP tells" not in f["detail"]  # only the part that has the stranger is named
+    both = {"dhcp": [ODD[0]], "upstream": [ODD[1]], "via": "dhcp (nmcli)"}
+    (b,) = dns.findings(both, None, GW, CIDR)
+    assert "resolve names at 1 address." in b["detail"]
+    assert "forwards every DNS query to 1 address." in b["detail"]
+    assert f"Unrecognized in DHCP: {ODD[0]}." in b["detail"]
+    assert f"Unrecognized upstream: {ODD[1]}." in b["detail"]
+    # private but outside this LAN (IPv4): unrecognized; a ULA stays the router's own
+    assert dns.classify("10.250.0.53", GW, CIDR)[0] == "public"
+    assert dns.classify("10.250.0.53")[0] == "lan"  # no LAN known: can't tell
+    assert dns.classify("fd00::1", GW, CIDR)[0] == "lan"
     assert not any(ip in f["title"] for ip in ODD + [GW])
     via_dhcp = {"dhcp": [ODD[0]], "upstream": [], "via": "dhcp (nmcli)"}
     (g,) = dns.findings(via_dhcp, None, GW, CIDR)
@@ -223,14 +245,18 @@ def test_evidence_update_is_one_transaction(tmp_path):
     before = st.evidence(did)
 
     def boom(ev):
-        st.db.execute("DELETE FROM evidence WHERE device_id=? AND source='dns'", (did,))
-        raise RuntimeError("killed mid-write")
+        # baseline is replaced, servers deleted, then its insert fails: a crash mid-write
+        return {"baseline": json.dumps({"dhcp": ["1.1.1.1"]}), "servers": object()}
 
-    with pytest.raises(RuntimeError):
+    with pytest.raises(sqlite3.Error):
         st.update_evidence(did, "dns", boom)
-    assert st.evidence(did) == before  # nothing half-written: the delete rolled back
+    assert st.evidence(did) == before  # nothing half-written: both keys rolled back
     assert st.update_evidence(did, "dns", lambda ev: None) is None
     assert st.evidence(did) == before
+    mem = Store(":memory:")  # a private in-memory store still works (shared connection)
+    mid = mem.upsert_seen("00:11:22:00:00:01", GW, None, "Technicolor", network=CIDR)
+    assert dns.record(mem, mid, dhcp=[GW], via="x", upstream=None)["dhcp"] == [GW]
+    assert dns.stored(mem.evidence(mid), "baseline") == {"dhcp": [GW]}
 
 
 def test_secondary_lan_reads_only_its_own_interface(monkeypatch):
@@ -254,7 +280,10 @@ def test_secondary_lan_reads_only_its_own_interface(monkeypatch):
 
     class St:
         def devices(self):
-            return [{"id": 1, "ip": GW, "mac": "m"}, {"id": 2, "ip": "10.98.0.1", "mac": "n"}]
+            return [
+                {"id": 1, "ip": GW, "mac": "m", "network": CIDR},
+                {"id": 2, "ip": "10.98.0.1", "mac": "n", "network": "10.98.0.0/24"},
+            ]
 
     scan._dns_pass(St(), {"iface": "eth0", "gateway": GW, "cidr": CIDR}, None, print)
     scan._dns_pass(
@@ -265,6 +294,27 @@ def test_secondary_lan_reads_only_its_own_interface(monkeypatch):
         primary=False,
     )
     assert seen == [("eth0", True), ("eth1", False)]
+
+    # two LANs whose gateways share an address: each lease lands on its own LAN's gateway
+    class Twin(St):
+        def devices(self):
+            return [
+                {"id": 7, "ip": GW, "mac": "p", "network": "10.97.0.0/24"},
+                {"id": 1, "ip": GW, "mac": "m", "network": CIDR},
+            ]
+
+    wrote = []
+    monkeypatch.setattr(
+        dns, "collect", lambda ctx, run=None, global_ok=True: {"servers": [GW], "via": "x"}
+    )
+    monkeypatch.setattr(
+        dns,
+        "record",
+        lambda store, did, **kw: wrote.append(did) or {"dhcp": [GW], "upstream": [], "via": "x"},
+    )
+    scan._dns_pass(Twin(), {"iface": "eth0", "gateway": GW, "cidr": CIDR}, None, print)
+    scan._dns_pass(Twin(), {"iface": "eth2", "gateway": GW, "cidr": "10.97.0.0/24"}, None, print)
+    assert wrote == [1, 7]
 
 
 def test_threat_pass_reads_the_evidence_and_wizard_never_sees_it(tmp_path):

@@ -64,6 +64,8 @@ def collect(
     # every interface, skipped or not: lets the appliance recognize this machine's own
     # addresses on networks it scans itself
     out["interfaces"] = [{k: c.get(k) for k in ("iface", "local_ip", "cidr", "mac")} for c in ctxs]
+    # the machine-wide resolver config describes the primary interface only
+    primary = ctxs[0]["iface"] if ctxs else None
     ctxs = [c for c in ctxs if c["cidr"] not in set(skip or [])]
     peers = _timed(errors, timings, "tailscale", discover.tailscale_peers, {})
     out["tailscale_peers_on_lan"] = len(peers)
@@ -112,7 +114,13 @@ def collect(
                 "ptr": ptr.get(ip),
                 "sightings": sorted({tuple(s) for s in sights}),
             }
-        lease = _timed(errors, timings, f"{tag}:dns_lease", lambda c=ctx: dns.collect(c), None)
+        lease = _timed(
+            errors,
+            timings,
+            f"{tag}:dns_lease",
+            lambda c=ctx: dns.collect(c, global_ok=c["iface"] == primary),
+            None,
+        )
         out["networks"].append(
             ctx
             | {

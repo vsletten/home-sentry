@@ -382,7 +382,11 @@ def _dns_pass(store, ctx, upstream, log, primary: bool = True) -> dict[str, Any]
 
     if not ctx or not ctx.get("gateway"):
         return None
-    gw = next((d for d in store.devices() if d["ip"] == ctx["gateway"] and d["mac"]), None)
+    # this LAN's gateway: two LANs can both have a 192.168.1.1, so the network must match
+    gws = [d for d in store.devices() if d["ip"] == ctx["gateway"] and d["mac"]]
+    gw = next((d for d in gws if d.get("network") == ctx.get("cidr")), None)
+    if gw is None:
+        gw = next((d for d in gws if not d.get("network")), None)
     if gw is None:
         return None
     got = dns.collect(ctx, global_ok=primary)

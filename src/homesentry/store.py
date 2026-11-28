@@ -234,34 +234,50 @@ class Store:
         """Read-modify-write of one device's evidence as a single IMMEDIATE transaction.
 
         `fn` gets the device's evidence rows and returns {key: value} to store under `source`
-        (each key's old rows are replaced), or None to change nothing. Another process (a CLI
-        scan beside the web app) cannot write between the read and the write, two calls on
-        this Store never interleave, and a crash leaves either the old rows or the new ones,
-        never a deleted key without its replacement."""
+        (each key's old rows are replaced), or None to change nothing.
+
+        It runs on a connection of its own, so nothing else (another thread's statements on
+        the shared connection, another process such as a CLI scan beside the web app) can
+        commit or roll back part of it, or write between its read and its write; a crash
+        leaves the old rows or the new ones, never a deleted key without its replacement."""
         with self._write_lock:
-            if self.db.in_transaction:  # another method's statement, committed by it anyway
-                self.db.commit()
-            self.db.execute("BEGIN IMMEDIATE")
+            if self.path == ":memory:":  # one private database: the shared connection is it
+                return self._update_evidence(self.db, device_id, source, fn)
+            conn = sqlite3.connect(self.path, timeout=30)
+            conn.row_factory = sqlite3.Row
             try:
-                values = fn(self.evidence(device_id))
-                if values is None:
-                    self.db.rollback()
-                    return None
-                now = time.time()
-                for key, value in values.items():
-                    self.db.execute(
-                        "DELETE FROM evidence WHERE device_id=? AND source=? AND key=?",
-                        (device_id, source, key),
-                    )
-                    self.db.execute(
-                        "INSERT INTO evidence(device_id, source, key, value, ts) VALUES(?,?,?,?,?)",
-                        (device_id, source, key, value, now),
-                    )
-                self.db.commit()
-                return values
-            except BaseException:
-                self.db.rollback()
-                raise
+                return self._update_evidence(conn, device_id, source, fn)
+            finally:
+                conn.close()
+
+    @staticmethod
+    def _update_evidence(conn, device_id, source, fn) -> dict[str, str] | None:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            rows = conn.execute(
+                "SELECT source, key, value, ts FROM evidence WHERE device_id=?"
+                " ORDER BY source, key",
+                (device_id,),
+            ).fetchall()
+            values = fn([dict(r) for r in rows])
+            if values is None:
+                conn.rollback()
+                return None
+            now = time.time()
+            for key, value in values.items():
+                conn.execute(
+                    "DELETE FROM evidence WHERE device_id=? AND source=? AND key=?",
+                    (device_id, source, key),
+                )
+                conn.execute(
+                    "INSERT INTO evidence(device_id, source, key, value, ts) VALUES(?,?,?,?,?)",
+                    (device_id, source, key, value, now),
+                )
+            conn.commit()
+            return values
+        except BaseException:
+            conn.rollback()
+            raise
 
     def evidence(self, device_id: int) -> list[dict[str, Any]]:
         rows = self.db.execute(
