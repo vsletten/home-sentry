@@ -70,6 +70,7 @@ def _run_scan(store, ports, threats, gateway, log, extra) -> dict[str, Any]:
             if net["ctx"]["cidr"] in scanned:
                 continue
             nets.append(_apply_network(store, net, {}, entries, log, sensor_macs=own))
+            _sensor_dns_pass(store, net)
             scanned.append(net["ctx"]["cidr"])
         sensor_report.append({"host": got["host"], "errors": got["probe"].get("errors") or {}})
     ports_ok = bool(ports and nets and all(n["ports_ok"] for n in nets))
@@ -137,11 +138,12 @@ def ingest_probe(store: Store, probe: dict[str, Any], sensor: str, log=print) ->
         except RuntimeError:
             local = set()
         own = sensors.sensor_macs(probe)
-        nets = [
-            _apply_network(store, n, {}, entries, log, sensor_macs=own)
-            for n in sensors.networks_from_probe(probe, sensor)
-            if n["ctx"]["cidr"] not in local
-        ]
+        nets = []
+        for net in sensors.networks_from_probe(probe, sensor):
+            if net["ctx"]["cidr"] in local:
+                continue
+            nets.append(_apply_network(store, net, {}, entries, log, sensor_macs=own))
+            _sensor_dns_pass(store, net)
         store.mark_presence(started, networks=[n["cidr"] for n in nets])
         threat.run(store, log=log)
         events = watch.diff(before, watch.snapshot(store), ports_scanned=False)
@@ -373,13 +375,8 @@ def _gateway_pass(store, ctx, entries, log) -> dict[str, Any] | None:
     return summary
 
 
-def _dns_pass(store, ctx, upstream, log, primary: bool = True) -> dict[str, Any] | None:
-    """Record which DNS servers this LAN is told to use (DHCP) and, when the gateway was
-    read this scan, which ones the gateway forwards to. Both live on the gateway's device
-    record; the first sight is the baseline, changes become events and findings. A
-    secondary LAN reads only its own interface's lease, never the machine-wide config."""
-    from . import dns
-
+def _dns_gateway(store, ctx) -> dict[str, Any] | None:
+    """Find this LAN's most recently seen gateway, never another LAN's same-IP device."""
     if not ctx or not ctx.get("gateway"):
         return None
     # this LAN's gateway: two LANs can both have a 192.168.1.1, so the network must match
@@ -391,7 +388,29 @@ def _dns_pass(store, ctx, upstream, log, primary: bool = True) -> dict[str, Any]
     )
     # Every sighting records its network (upsert_seen), and this LAN was swept just before,
     # so its gateway carries this CIDR; a record without one is never guessed at.
-    gw = next((d for d in gws if d.get("network") == ctx.get("cidr")), None)
+    return next((d for d in gws if d.get("network") == ctx.get("cidr")), None)
+
+
+def _sensor_dns_pass(store, net) -> None:
+    """A sensor's unread lease preserves prior evidence; never use the appliance's DNS."""
+    from . import dns
+
+    got = net.get("dns")
+    if got is None:
+        return
+    gw = _dns_gateway(store, net["ctx"])
+    if gw is not None:
+        dns.record(store, gw["id"], dhcp=got["servers"], via=got["via"], upstream=None)
+
+
+def _dns_pass(store, ctx, upstream, log, primary: bool = True) -> dict[str, Any] | None:
+    """Record which DNS servers this LAN is told to use (DHCP) and, when the gateway was
+    read this scan, which ones the gateway forwards to. Both live on the gateway's device
+    record; the first sight is the baseline, changes become events and findings. A
+    secondary LAN reads only its own interface's lease, never the machine-wide config."""
+    from . import dns
+
+    gw = _dns_gateway(store, ctx)
     if gw is None:
         return None
     got = dns.collect(ctx, global_ok=primary)

@@ -494,6 +494,86 @@ def test_scan_records_baseline_then_change_then_accept_rebaselines(house):
     assert ODD[1] not in snap and "DNS points at" in snap
 
 
+@pytest.mark.parametrize("ingestion", ["scan", "manual"])
+def test_sensor_dns_baseline_change_and_unread_lease(house, monkeypatch, ingestion):
+    from concurrent.futures import Future
+
+    from homesentry import discover, scan, sensors
+
+    st, _ = house
+    monkeypatch.setattr(discover, "lan_contexts", lambda: [])
+    lease = {"servers": [GW], "via": "dhcp (ipconfig)"}
+    net = {
+        "cidr": CIDR,
+        "iface": "en0",
+        "gateway": GW,
+        "local_ip": "10.99.0.30",
+        "mac": "00:11:22:00:00:30",
+        "hosts": {GW: {"mac": "00:11:22:00:00:01"}},
+        "dns": lease,
+    }
+    probe = {"networks": [net]}
+
+    def pending(**kwargs):
+        fut = Future()
+        fut.set_result({"host": "test-sensor", "probe": probe})
+        return [fut]
+
+    monkeypatch.setattr(sensors, "start", pending)
+
+    def ingest():
+        if ingestion == "manual":
+            return scan.ingest_probe(st, probe, "test-sensor", log=lambda m: None)
+        return scan.run_scan(st, gateway=False, log=lambda m: None)
+
+    ingest()
+    gw = next(d for d in st.devices() if d["ip"] == GW and d["network"] == CIDR)
+    did = gw["id"]
+    assert dns.stored(st.evidence(did), "baseline") == {"dhcp": [GW]}
+    assert dns.stored(st.evidence(did)) == {"dhcp": [GW], "upstream": [], "via": "dhcp (ipconfig)"}
+    assert not [e for e in st.events() if e["kind"] == "dns_changed"]
+
+    lease["servers"] = [ODD[0]]
+    ingest()
+    changed = [e for e in st.events() if e["kind"] == "dns_changed"]
+    assert len(changed) == 1 and changed[0]["device_id"] == did
+    assert changed[0]["severity"] == "high"
+    assert any("DNS points at an unrecognized" in f["title"] for f in st.findings(did))
+    assert dns.stored(st.evidence(did), "baseline") == {"dhcp": [GW]}
+    previous = [e for e in st.evidence(did) if e["source"] == "dns"]
+
+    net["dns"] = None  # a failed remote read is not an empty resolver set
+    ingest()
+    assert [e for e in st.evidence(did) if e["source"] == "dns"] == previous
+    del net["dns"]  # probes from older sensors remain compatible too
+    ingest()
+    assert [e for e in st.evidence(did) if e["source"] == "dns"] == previous
+    assert len([e for e in st.events() if e["kind"] == "dns_changed"]) == 1
+
+
+def test_sensor_dns_selects_newest_gateway_on_exact_network(monkeypatch):
+    from homesentry import scan
+
+    class St:
+        def devices(self):
+            return [
+                {"id": 1, "ip": GW, "mac": "old", "network": CIDR, "last_seen": 1},
+                {"id": 2, "ip": GW, "mac": "new", "network": CIDR, "last_seen": 2},
+                {"id": 3, "ip": GW, "mac": "other", "network": "10.98.0.0/24", "last_seen": 3},
+                {"id": 4, "ip": GW, "mac": None, "network": CIDR, "last_seen": 4},
+            ]
+
+    wrote = []
+    monkeypatch.setattr(dns, "record", lambda store, did, **kw: wrote.append((did, kw)))
+    net = {"ctx": {"gateway": GW, "cidr": CIDR}, "dns": {"servers": [GW], "via": "remote"}}
+    scan._sensor_dns_pass(St(), net)
+    assert wrote == [(2, {"dhcp": [GW], "via": "remote", "upstream": None})]
+    # No matching gateway (including a missing network) means no speculative attribution.
+    for ctx in ({"gateway": GW, "cidr": "10.97.0.0/24"}, {"gateway": GW}, {}):
+        scan._sensor_dns_pass(St(), dict(net, ctx=ctx))
+    assert len(wrote) == 1
+
+
 def test_ask_scrubber_redacts_compressed_ipv6():
     from homesentry import agent
 
