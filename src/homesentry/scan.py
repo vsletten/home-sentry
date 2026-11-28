@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import time
 from typing import Any
 
@@ -70,6 +71,7 @@ def _run_scan(store, ports, threats, gateway, log, extra) -> dict[str, Any]:
             if net["ctx"]["cidr"] in scanned:
                 continue
             nets.append(_apply_network(store, net, {}, entries, log, sensor_macs=own))
+            _sensor_dns_pass(store, net, log)
             scanned.append(net["ctx"]["cidr"])
         sensor_report.append({"host": got["host"], "errors": got["probe"].get("errors") or {}})
     ports_ok = bool(ports and nets and all(n["ports_ok"] for n in nets))
@@ -132,16 +134,22 @@ def ingest_probe(store: Store, probe: dict[str, Any], sensor: str, log=print) ->
         started = time.time()
         before = watch.snapshot(store)
         entries = kblib.load()
+        local_scope_known = True
         try:
             local = {c["cidr"] for c in discover.lan_contexts()}
-        except RuntimeError:
+        except (RuntimeError, OSError):
+            local_scope_known = False
             local = set()
+            log("dns: local network scope is unknown; keeping previous sensor DNS evidence")
         own = sensors.sensor_macs(probe)
-        nets = [
-            _apply_network(store, n, {}, entries, log, sensor_macs=own)
-            for n in sensors.networks_from_probe(probe, sensor)
-            if n["ctx"]["cidr"] not in local
-        ]
+        nets = []
+        for net in sensors.networks_from_probe(probe, sensor):
+            if net["ctx"]["cidr"] in local:
+                continue
+            nets.append(_apply_network(store, net, {}, entries, log, sensor_macs=own))
+            if local_scope_known:
+                _sensor_dns_pass(store, net, log)
+            local.add(net["ctx"]["cidr"])
         store.mark_presence(started, networks=[n["cidr"] for n in nets])
         threat.run(store, log=log)
         events = watch.diff(before, watch.snapshot(store), ports_scanned=False)
@@ -373,15 +381,8 @@ def _gateway_pass(store, ctx, entries, log) -> dict[str, Any] | None:
     return summary
 
 
-def _dns_pass(store, ctx, upstream, log, primary: bool = True) -> dict[str, Any] | None:
-    """Record which DNS servers this LAN is told to use (DHCP) and, when the gateway was
-    read this scan, which ones the gateway forwards to. Both live on the gateway's device
-    record; the first sight is the baseline, changes become events and findings. A
-    secondary LAN reads only its own interface's lease, never the machine-wide config.
-    One MAC has one device/current network: if shared by LANs, only the retained network
-    gets DNS evidence. Skip the others rather than overwrite its baseline with another LAN."""
-    from . import dns
-
+def _dns_gateway(store, ctx) -> dict[str, Any] | None:
+    """Find this LAN's most recently seen gateway, never another LAN's same-IP device."""
     if not ctx or not ctx.get("gateway"):
         return None
     # this LAN's gateway: two LANs can both have a 192.168.1.1, so the network must match
@@ -393,7 +394,75 @@ def _dns_pass(store, ctx, upstream, log, primary: bool = True) -> dict[str, Any]
     )
     # Every sighting records its network (upsert_seen), and this LAN was swept just before,
     # so its gateway carries this CIDR; a record without one is never guessed at.
-    gw = next((d for d in gws if d.get("network") == ctx.get("cidr")), None)
+    return next((d for d in gws if d.get("network") == ctx.get("cidr")), None)
+
+
+def _sensor_dns_pass(store, net, log=print) -> None:
+    """A sensor's unread lease preserves prior evidence; never use the appliance's DNS."""
+    from . import dns
+
+    got = net.get("dns")
+    if got is None:
+        return
+    cidr = net["ctx"].get("cidr")
+    try:
+        if not isinstance(cidr, str) or "/" not in cidr:
+            raise ValueError("missing CIDR")
+        ipaddress.ip_network(cidr)
+    except ValueError:
+        log("dns: ignoring sensor DNS without a valid network CIDR; keeping previous evidence")
+        return
+    if (
+        not isinstance(got, dict)
+        or not isinstance(got.get("servers"), list)
+        or not all(isinstance(ip, str) for ip in got["servers"])
+        or not isinstance(got.get("via"), str)
+        or not got["via"].strip()
+        or (
+            "lease_servers" in got
+            and (
+                not isinstance(got["lease_servers"], list)
+                or not all(isinstance(ip, str) for ip in got["lease_servers"])
+                or any(not dns._clean([ip]) for ip in got["lease_servers"])
+            )
+        )
+    ):
+        log("dns: ignoring malformed sensor DNS block; keeping previous evidence")
+        return
+    if not dns._clean(got["servers"]):
+        log("dns: ignoring sensor DNS block without valid resolvers; keeping previous evidence")
+        return
+    gw = _dns_gateway(store, net["ctx"])
+    # A sensor may read its lease even when ARP misses a replaced gateway. Do not attach
+    # that observation to a stale stored gateway solely because the address was reused.
+    if gw is not None and net.get("neigh", {}).get(gw["ip"]) == gw["mac"]:
+        prior = dns.stored(store.evidence(gw["id"])) or {}
+        if prior.get("network") and prior["network"] != cidr:
+            log(f"dns: skipping {cidr}: shared gateway DNS is pinned to another LAN")
+            return
+        dns.record(
+            store,
+            gw["id"],
+            dhcp=got["servers"],
+            via=got["via"],
+            upstream=None,
+            lease_servers=got.get("lease_servers"),
+            network=cidr,
+        )
+
+
+def _dns_pass(store, ctx, upstream, log, primary: bool = True) -> dict[str, Any] | None:
+    """Record which DNS servers this LAN is told to use (DHCP) and, when the gateway was
+    read this scan, which ones the gateway forwards to. Both live on the gateway's device
+    record; the first sight is the baseline, changes become events and findings. A
+    secondary LAN reads only its own interface's lease, never the machine-wide config.
+    One MAC has one device/current network: if shared by LANs, only the retained network
+    gets DNS evidence. Skip the others rather than overwrite its baseline with another LAN."""
+    from . import dns
+
+    if not ctx or not ctx.get("gateway"):
+        return None
+    gw = _dns_gateway(store, ctx)
     if gw is None:
         log(
             f"dns: skipping {ctx.get('cidr')}: no gateway device matching this LAN; "

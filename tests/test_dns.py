@@ -497,6 +497,313 @@ def test_scan_records_baseline_then_change_then_accept_rebaselines(house):
     assert ODD[1] not in snap and "DNS points at" in snap
 
 
+@pytest.mark.parametrize("ingestion", ["scan", "manual"])
+def test_sensor_dns_baseline_change_and_unread_lease(house, monkeypatch, ingestion):
+    from concurrent.futures import Future
+
+    from homesentry import discover, scan, sensors
+
+    st, _ = house
+    monkeypatch.setattr(discover, "lan_contexts", lambda: [])
+    lease = {"servers": [GW], "via": "dhcp (ipconfig)"}
+    net = {
+        "cidr": CIDR,
+        "iface": "en0",
+        "gateway": GW,
+        "local_ip": "10.99.0.30",
+        "mac": "00:11:22:00:00:30",
+        "hosts": {GW: {"mac": "00:11:22:00:00:01"}},
+        "dns": lease,
+    }
+    # A second interface on the same LAN must not overwrite its authoritative first view.
+    duplicate = dict(net, iface="en1", dns={"servers": ["1.1.1.1"], "via": "scutil"})
+    probe = {"networks": [net, duplicate]}
+
+    def pending(**kwargs):
+        fut = Future()
+        fut.set_result({"host": "test-sensor", "probe": probe})
+        return [fut]
+
+    monkeypatch.setattr(sensors, "start", pending)
+    did = st.upsert_seen("00:11:22:00:00:01", GW, None, "TestCo", network=CIDR)
+    upstream = ["75.75.75.75"]
+    dns.record(st, did, dhcp=None, via=None, upstream=upstream, network=CIDR)
+
+    def ingest():
+        if ingestion == "manual":
+            return scan.ingest_probe(st, probe, "test-sensor", log=lambda m: None)
+        return scan.run_scan(st, gateway=False, log=lambda m: None)
+
+    ingest()
+    gw = next(d for d in st.devices() if d["ip"] == GW and d["network"] == CIDR)
+    did = gw["id"]
+    baseline = {"dhcp": [GW], "upstream": upstream}
+    assert dns.stored(st.evidence(did), "baseline") == baseline
+    assert dns.stored(st.evidence(did)) == {
+        "dhcp": [GW],
+        "upstream": upstream,
+        "via": "dhcp (ipconfig)",
+        "network": CIDR,
+    }
+    assert not [e for e in st.events() if e["kind"] == "dns_changed"]
+
+    lease["servers"] = [ODD[0]]
+    ingest()
+    changed = [e for e in st.events() if e["kind"] == "dns_changed"]
+    assert len(changed) == 1 and changed[0]["device_id"] == did
+    assert changed[0]["severity"] == "high"
+    assert any("DNS points at an unrecognized" in f["title"] for f in st.findings(did))
+    assert dns.stored(st.evidence(did), "baseline") == baseline
+    assert dns.stored(st.evidence(did))["upstream"] == upstream
+    previous = [e for e in st.evidence(did) if e["source"] == "dns"]
+
+    net["dns"] = None  # a failed remote read is not an empty resolver set
+    ingest()
+    assert [e for e in st.evidence(did) if e["source"] == "dns"] == previous
+    del net["dns"]  # probes from older sensors remain compatible too
+    ingest()
+    assert [e for e in st.evidence(did) if e["source"] == "dns"] == previous
+    assert len([e for e in st.events() if e["kind"] == "dns_changed"]) == 1
+
+
+@pytest.mark.parametrize("scope", ["unknown", "os-error", "local", "remote"])
+def test_manual_sensor_dns_requires_known_remote_scope(house, monkeypatch, scope):
+    from homesentry import discover, scan
+
+    st, _ = house
+    mac = "00:11:22:00:00:01"
+    did = st.upsert_seen(mac, GW, None, "TestCo", network=CIDR)
+    dns.record(st, did, dhcp=[GW], via="dhcp (nmcli)", upstream=None, network=CIDR)
+    previous = [e for e in st.evidence(did) if e["source"] == "dns"]
+
+    def local_contexts():
+        if scope == "unknown":
+            raise RuntimeError("local discovery failed")
+        if scope == "os-error":
+            raise OSError("interface disappeared")
+        return [{"cidr": CIDR}] if scope == "local" else []
+
+    monkeypatch.setattr(discover, "lan_contexts", local_contexts)
+    net = {
+        "cidr": CIDR,
+        "iface": "en0",
+        "gateway": GW,
+        "local_ip": "10.99.0.30",
+        "hosts": {GW: {"mac": mac}},
+        "dns": {"servers": [ODD[0]], "via": "dhcp (ipconfig)"},
+    }
+    logs = []
+    result = scan.ingest_probe(st, {"networks": [net]}, "test-sensor", log=logs.append)
+    changed = [e for e in st.events() if e["kind"] == "dns_changed"]
+    if scope == "remote":
+        assert dns.stored(st.evidence(did))["dhcp"] == [ODD[0]]
+        assert len(changed) == 1 and changed[0]["device_id"] == did
+    else:
+        assert [e for e in st.evidence(did) if e["source"] == "dns"] == previous
+        assert not changed
+    if scope in ("unknown", "os-error"):
+        # Legacy best-effort inventory still imports; only DNS authority fails closed.
+        assert result["networks"][0]["hosts"] == 1
+        assert any("local network scope is unknown" in msg for msg in logs)
+    elif scope == "local":
+        assert result["networks"] == []
+
+
+@pytest.mark.parametrize("via", ["", "   ", "\t\n", None, " resolv.conf "])
+def test_sensor_dns_requires_nonblank_source(house, monkeypatch, via):
+    from homesentry import discover, scan
+
+    st, _ = house
+    monkeypatch.setattr(discover, "lan_contexts", lambda: [])
+    mac = "00:11:22:00:00:01"
+    did = st.upsert_seen(mac, GW, None, "TestCo", network=CIDR)
+    dns.record(st, did, dhcp=[GW], via="dhcp (nmcli)", upstream=None, network=CIDR)
+    previous = [e for e in st.evidence(did) if e["source"] == "dns"]
+    baseline = dns.stored(previous, "baseline")
+    net = {
+        "cidr": CIDR,
+        "iface": "en0",
+        "gateway": GW,
+        "local_ip": "10.99.0.30",
+        "hosts": {GW: {"mac": mac}},
+        "dns": {"servers": [ODD[0]], "via": via},
+    }
+    scan.ingest_probe(st, {"networks": [net]}, "test-sensor", log=lambda m: None)
+    changed = [e for e in st.events() if e["kind"] == "dns_changed"]
+    assert dns.stored(st.evidence(did), "baseline") == baseline
+    if via and via.strip():
+        cur = dns.stored(st.evidence(did))
+        assert cur["via"] == via  # validate without normalizing valid source evidence
+        assert cur["dhcp"] == [ODD[0]]
+        assert len(changed) == 1
+    else:
+        assert [e for e in st.evidence(did) if e["source"] == "dns"] == previous
+        assert not changed
+
+
+@pytest.mark.parametrize(
+    "lease",
+    [
+        False,
+        [],
+        {},
+        {"servers": [GW]},
+        {"servers": GW, "via": "x"},
+        {"servers": [None], "via": "x"},
+        {"servers": [GW], "via": {}},
+        {"servers": [], "via": "x"},
+        {"servers": ["not-an-ip"], "via": "x"},
+        {"servers": [GW], "via": "x", "lease_servers": GW},
+        {"servers": [GW], "via": "x", "lease_servers": [None]},
+        {"servers": [GW], "via": "x", "lease_servers": ["not-an-ip"]},
+    ],
+)
+def test_sensor_dns_ignores_malformed_lease(house, monkeypatch, lease):
+    from homesentry import scan
+
+    st, _ = house
+    did = st.upsert_seen("00:11:22:00:00:01", GW, None, "TestCo", network=CIDR)
+    dns.record(st, did, dhcp=[GW], via="dhcp (ipconfig)", upstream=None)
+    previous = st.evidence(did)
+    logs = []
+    scan._sensor_dns_pass(
+        st,
+        {"ctx": {"gateway": GW, "cidr": CIDR}, "neigh": {GW: "00:11:22:00:00:01"}, "dns": lease},
+        logs.append,
+    )
+    assert st.evidence(did) == previous
+    assert any("keeping previous evidence" in msg for msg in logs)
+
+
+@pytest.mark.parametrize("cidr", ["", None, "not-a-network", GW, "10.99.0.1/24"])
+def test_sensor_dns_requires_valid_network_before_baselining(house, cidr):
+    from homesentry import scan
+
+    st, _ = house
+    mac = "00:11:22:00:00:01"
+    did = st.upsert_seen(mac, GW, None, "TestCo", network=cidr)
+    before = watch.snapshot(st)
+    scan._sensor_dns_pass(
+        st,
+        {
+            "ctx": {"gateway": GW, "cidr": cidr},
+            "neigh": {GW: mac},
+            "dns": {"servers": [ODD[0]], "via": "dhcp (ipconfig)"},
+        },
+        log=lambda m: None,
+    )
+    assert dns.stored(st.evidence(did)) is None
+    assert dns.stored(st.evidence(did), "baseline") is None
+    assert watch.diff(before, watch.snapshot(st), ports_scanned=False) == []
+
+
+def test_sensor_dns_fresh_source_replaces_stale_lease_attribution(house):
+    from homesentry import scan
+
+    st, _ = house
+    mac = "00:11:22:00:00:01"
+    did = st.upsert_seen(mac, GW, None, "TestCo", network=CIDR)
+    dns.record(
+        st,
+        did,
+        dhcp=[GW, ODD[0]],
+        via="ipconfig + scutil (interface)",
+        upstream=None,
+        lease_servers=[GW],
+        network=CIDR,
+    )
+    net = {
+        "ctx": {"gateway": GW, "cidr": CIDR},
+        "neigh": {GW: mac},
+        "dns": {"servers": [ODD[0]], "via": "dhcp (nmcli)"},
+    }
+    scan._sensor_dns_pass(st, net, log=lambda m: None)
+    cur = dns.stored(st.evidence(did))
+    assert "lease_servers" not in cur
+    assert cur["via"] == "dhcp (nmcli)"
+    assert (
+        dns.findings(cur, dns.stored(st.evidence(did), "baseline"), GW, CIDR)[0]["severity"]
+        == "high"
+    )
+
+
+def test_sensor_dns_selects_newest_gateway_on_exact_network(monkeypatch):
+    from homesentry import scan
+
+    class St:
+        def evidence(self, did):
+            return []
+
+        def devices(self):
+            return [
+                {"id": 1, "ip": GW, "mac": "old", "network": CIDR, "last_seen": 1},
+                {"id": 2, "ip": GW, "mac": "new", "network": CIDR, "last_seen": 2},
+                {"id": 3, "ip": GW, "mac": "other", "network": "10.98.0.0/24", "last_seen": 3},
+                {"id": 4, "ip": GW, "mac": None, "network": CIDR, "last_seen": 4},
+            ]
+
+    wrote = []
+    monkeypatch.setattr(dns, "record", lambda store, did, **kw: wrote.append((did, kw)))
+    net = {
+        "ctx": {"gateway": GW, "cidr": CIDR},
+        "neigh": {GW: "new"},
+        "dns": {"servers": [GW], "via": "remote"},
+    }
+    scan._sensor_dns_pass(St(), net)
+    assert wrote == [
+        (
+            2,
+            {
+                "dhcp": [GW],
+                "via": "remote",
+                "upstream": None,
+                "lease_servers": None,
+                "network": CIDR,
+            },
+        )
+    ]
+    # No matching gateway (including a missing network) means no speculative attribution.
+    for ctx in ({"gateway": GW, "cidr": "10.97.0.0/24"}, {"gateway": GW}, {}):
+        scan._sensor_dns_pass(St(), dict(net, ctx=ctx))
+    assert len(wrote) == 1
+    # A missed/replaced gateway must not inherit a lease on the stale stored device.
+    scan._sensor_dns_pass(St(), dict(net, neigh={}))
+    scan._sensor_dns_pass(St(), dict(net, neigh={GW: "replacement"}))
+    assert len(wrote) == 1
+
+
+def test_sensor_dns_preserves_mixed_lease_attribution_and_network_pin(house):
+    from homesentry import scan
+
+    st, _ = house
+    mac = "00:11:22:00:00:01"
+    did = st.upsert_seen(mac, GW, None, "TestCo", network=CIDR)
+    net = {
+        "ctx": {"gateway": GW, "cidr": CIDR},
+        "neigh": {GW: mac},
+        "dns": {
+            "servers": [ODD[0], "2001:4860:4860::8888"],
+            "via": "ipconfig + scutil (interface)",
+            "lease_servers": [ODD[0]],
+        },
+    }
+    scan._sensor_dns_pass(st, net)
+    ev = st.evidence(did)
+    cur = dns.stored(ev)
+    assert cur["lease_servers"] == [ODD[0]] and cur["network"] == CIDR
+    assert dns.findings(cur, dns.stored(ev, "baseline"), GW, CIDR)[0]["severity"] == "high"
+    # A same-MAC sighting moves its current network; the DNS evidence must stay pinned.
+    other = "10.98.0.0/24"
+    st.upsert_seen(mac, GW, None, "TestCo", network=other)
+    logs = []
+    scan._sensor_dns_pass(st, dict(net, ctx={"gateway": GW, "cidr": other}), logs.append)
+    assert st.evidence(did) == ev
+    assert any("pinned to another LAN" in msg for msg in logs)
+    # The local pass honors the same pin when the sensor established it first.
+    scan._dns_pass(st, {"gateway": GW, "cidr": other}, None, logs.append)
+    assert st.evidence(did) == ev
+
+
 def test_ask_scrubber_redacts_compressed_ipv6():
     from homesentry import agent
 

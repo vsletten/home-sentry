@@ -125,6 +125,7 @@ def networks_from_probe(probe: dict[str, Any], sensor: str) -> list[dict[str, An
                 "mdns": by["mdns"],
                 "ssdp": by["ssdp"],
                 "svc": by["ports"] if ports_ran else None,
+                "dns": n.get("dns"),
                 "via": sensor,
             }
         )
