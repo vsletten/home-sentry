@@ -400,6 +400,10 @@ def _dns_pass(store, ctx, upstream, log, primary: bool = True) -> dict[str, Any]
             "a shared gateway MAC is watched only on its retained network"
         )
         return None
+    prior = dns.stored(store.evidence(gw["id"])) or {}
+    if prior.get("network") and prior["network"] != ctx.get("cidr"):
+        log(f"dns: skipping {ctx.get('cidr')}: shared gateway DNS is pinned to another LAN")
+        return None
     got = dns.collect(ctx, global_ok=primary)
     if got is None and upstream is None:
         if primary:
@@ -412,6 +416,7 @@ def _dns_pass(store, ctx, upstream, log, primary: bool = True) -> dict[str, Any]
         via=got["via"] if got else None,
         upstream=upstream,
         lease_servers=got.get("lease_servers") if got else None,
+        network=ctx.get("cidr"),
     )
     said = dns.describe(cur["dhcp"], ctx["gateway"], ctx["cidr"])
     up = dns.describe(cur["upstream"], ctx["gateway"], ctx["cidr"]) if cur["upstream"] else None

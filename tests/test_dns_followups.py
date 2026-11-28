@@ -115,7 +115,43 @@ def test_shared_gateway_mac_skips_nonretained_lan(tmp_path, monkeypatch):
     assert scan._dns_pass(st, second, None, logs.append, primary=False)
     assert calls == [("eth1", False)]
     assert any("skipping" in log and first["cidr"] in log for log in logs)
-    assert dns.stored(st.evidence(did)) == {"dhcp": [second["gateway"]], "upstream": [], "via": "x"}
+    assert dns.stored(st.evidence(did)) == {
+        "dhcp": [second["gateway"]],
+        "upstream": [],
+        "via": "x",
+        "network": second["cidr"],
+    }
+    # The pinned evidence pair must never be repurposed if sightings later retain another LAN.
+    before = st.evidence(did)
+    st.upsert_seen(mac, first["gateway"], None, "V", network=first["cidr"])
+    assert scan._dns_pass(st, first, ["8.8.8.8"], logs.append) is None
+    assert st.evidence(did) == before
+    assert calls == [("eth1", False)]
+    assert did not in watch.snapshot(st)["dns"]
+    assert (
+        dns.findings(dns.stored(before), {"dhcp": ["9.9.9.9"]}, first["gateway"], first["cidr"])
+        == []
+    )
+    # Returning to the pinned LAN reuses its own unchanged baseline, not the other LAN's.
+    st.upsert_seen(mac, second["gateway"], None, "V", network=second["cidr"])
+    assert scan._dns_pass(st, second, None, logs.append, primary=False)
+    assert dns.stored(st.evidence(did), "baseline") == {"dhcp": [second["gateway"]]}
+
+
+def test_dns_acceptance_does_not_hide_same_set_household_escalation(tmp_path):
+    st = Store(tmp_path / "t.db")
+    did = st.upsert_seen("00:11:22:00:00:01", "10.99.0.1", None, "V", network="10.99.0.0/24")
+    ips = ["1.1.1.1", "2606:4701::53"]
+    cur = dns.record(st, did, ips, "ipconfig + scutil (interface)", None, lease_servers=["1.1.1.1"])
+    medium = dns.findings(cur, None, None, None)[0]
+    assert medium["severity"] == "medium"
+    fk = watch.finding_key(medium)
+    st.accept_risk(did, fk, "only this machine")
+    for via, leases in [("ipconfig + scutil (interface)", ips), ("dhcp (ipconfig)", None)]:
+        cur = dns.record(st, did, ips, via, None, lease_servers=leases)
+        high = dns.findings(cur, None, None, None)[0]
+        assert high["severity"] == "high"
+        assert (did, watch.finding_key(high)) not in st.accepted()
 
 
 def test_mixed_macos_sources_keep_dhcp_alarm_and_os_config_wording(tmp_path):

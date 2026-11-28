@@ -319,6 +319,7 @@ def record(
     via: str | None,
     upstream: list[str] | None,
     lease_servers: list[str] | None = None,
+    network: str | None = None,
 ) -> dict[str, Any]:
     """Store what we saw this scan. A part we could not read this time (no gateway read,
     nmcli missing) keeps its previous value: 'unknown right now' is not 'changed'.
@@ -329,13 +330,18 @@ def record(
     dhcp = _clean(dhcp) if dhcp is not None else None
     upstream = _clean(upstream) if upstream is not None else None
 
-    def update(ev: list[dict[str, Any]]) -> dict[str, str]:
+    def update(ev: list[dict[str, Any]]) -> dict[str, str] | None:
         prev = stored(ev) or {}
+        if prev.get("network") and network != prev["network"]:
+            cur.update(prev)
+            return None  # a shared MAC never repurposes its pinned evidence/baseline pair
         cur.update(
             dhcp=dhcp if dhcp is not None else prev.get("dhcp") or [],
             upstream=upstream if upstream is not None else prev.get("upstream") or [],
             via=via or prev.get("via"),
         )
+        if network:
+            cur["network"] = network
         # A mixed macOS list retains which addresses really came from a lease, so adding
         # an OS-configured IPv6 resolver cannot downgrade an unrecognized DHCP resolver.
         if dhcp is None and "lease_servers" in prev:
@@ -406,7 +412,7 @@ def findings(
     gateway: str | None,
     cidr: str | None,
 ) -> list[dict[str, Any]]:
-    if not cur:
+    if not cur or (cur.get("network") and cur["network"] != cidr):
         return []
     dhcp, up = cur.get("dhcp") or [], cur.get("upstream") or []
     via = cur.get("via") or "this machine"
@@ -420,6 +426,8 @@ def findings(
     unknown = u_dhcp + [ip for ip in u_up if ip not in u_dhcp]
     unknown_in_lease = any(ip in (cur.get("lease_servers") or []) for ip in u_dhcp)
     if unknown:
+        household = bool(u_up or lease or unknown_in_lease)
+        scope = "household" if household else "this machine"
 
         def n_addr(n: int) -> str:
             return f"{n} address{'es' if n != 1 else ''}"
@@ -442,9 +450,11 @@ def findings(
             {
                 # high when the house is affected for sure (the lease, or the gateway itself);
                 # one machine's own config is worth a look, not an alarm
-                "severity": "high" if u_up or lease or unknown_in_lease else "medium",
+                "severity": "high" if household else "medium",
                 "kind": "config",
-                "title": f"DNS points at an unrecognized resolver (set {fingerprint(dhcp, up)})",
+                "title": (
+                    f"DNS points at an unrecognized resolver (set {fingerprint(dhcp, up)}; {scope})"
+                ),
                 "detail": (
                     f"{where} HomeSentry doesn't recognize "
                     f"{'them' if len(unknown) != 1 else 'it'}: not your gateway, not a device "
