@@ -171,8 +171,12 @@ def main(argv: list[str] | None = None) -> None:
         return
     if a.cmd == "outside":
         from . import outside
+        from .watch import ScanBusy
 
-        outside.run_and_record(store)
+        try:
+            outside.run_and_record(store)
+        except ScanBusy as e:  # nothing recorded; the timer's tick runs it when due
+            print(f"skipped: {e}")
         return
     if a.cmd == "gateway":
         import json
@@ -191,8 +195,14 @@ def main(argv: list[str] | None = None) -> None:
         return
     if a.cmd == "threats":
         from . import threat
+        from .watch import ScanBusy, scan_lock
 
-        threat.run(store)
+        try:  # a scan replaces findings too: never interleave the two
+            with scan_lock():
+                threat.run(store)
+        except ScanBusy as e:
+            print(f"skipped: {e}")
+            return
         for d in store.devices():
             for f in store.findings(d["id"]):
                 if f["severity"] != "info":

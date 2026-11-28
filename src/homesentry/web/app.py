@@ -130,9 +130,11 @@ def create_app(store: Store | None = None, llm: LLM | None = None) -> FastAPI:
     @app.post("/threats")
     def threats():
         def job(log):
-            from .. import threat
+            from .. import threat, watch
 
-            threat.run(S(), log=log)
+            # a scan replaces findings too: one at a time, or a stale pass hides new ones
+            with watch.scan_lock():
+                threat.run(S(), log=log)
 
         background(job)
         return RedirectResponse("/", status_code=303)

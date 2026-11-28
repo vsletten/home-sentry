@@ -385,7 +385,12 @@ def test_timeline_event_on_change_with_severity_by_what_it_changed_to():
     assert (e["kind"], e["severity"]) == ("dns_changed", "medium")
     assert e["title"] == "Gateway now forwards DNS to different servers"
     assert "Comcast/Xfinity" in e["detail"] and "Cloudflare (2)" in e["detail"]
-    assert e["data"] == {"old": ["75.75.75.75"], "new": ["1.1.1.1", "1.0.0.1"], "which": "upstream"}
+    assert e["data"] == {
+        "old": ["75.75.75.75"],
+        "new": ["1.1.1.1", "1.0.0.1"],
+        "which": "upstream",
+        "network": CIDR,
+    }
     bad = empty | {"dns": {1: {"dhcp": [ODD[0]], "upstream": ["75.75.75.75"]}}}
     (e,) = watch.diff(before, bad, ports_scanned=False)
     assert (e["kind"], e["severity"]) == ("dns_changed", "high")
@@ -544,6 +549,7 @@ def test_sensor_dns_baseline_change_and_unread_lease(house, monkeypatch, ingesti
         "upstream": upstream,
         "via": "dhcp (ipconfig)",
         "network": CIDR,
+        "gateway": GW,
     }
     assert not [e for e in st.events() if e["kind"] == "dns_changed"]
 
@@ -759,6 +765,7 @@ def test_sensor_dns_selects_newest_gateway_on_exact_network(monkeypatch):
                 "upstream": None,
                 "lease_servers": None,
                 "network": CIDR,
+                "gateway": GW,
             },
         )
     ]
@@ -772,7 +779,7 @@ def test_sensor_dns_selects_newest_gateway_on_exact_network(monkeypatch):
     assert len(wrote) == 1
 
 
-def test_sensor_dns_preserves_mixed_lease_attribution_and_network_pin(house):
+def test_sensor_dns_preserves_mixed_lease_attribution_and_network_pin(house, monkeypatch):
     from homesentry import scan
 
     st, _ = house
@@ -792,16 +799,25 @@ def test_sensor_dns_preserves_mixed_lease_attribution_and_network_pin(house):
     cur = dns.stored(ev)
     assert cur["lease_servers"] == [ODD[0]] and cur["network"] == CIDR
     assert dns.findings(cur, dns.stored(ev, "baseline"), GW, CIDR)[0]["severity"] == "high"
-    # A same-MAC sighting moves its current network; the DNS evidence must stay pinned.
+    # A same-MAC sighting moves its current network; the first LAN's DNS evidence stays
+    # pinned and the other LAN gets its own record pair instead of overwriting it.
     other = "10.98.0.0/24"
     st.upsert_seen(mac, GW, None, "TestCo", network=other)
-    logs = []
-    scan._sensor_dns_pass(st, dict(net, ctx={"gateway": GW, "cidr": other}), logs.append)
-    assert st.evidence(did) == ev
-    assert any("pinned to another LAN" in msg for msg in logs)
-    # The local pass honors the same pin when the sensor established it first.
-    scan._dns_pass(st, {"gateway": GW, "cidr": other}, None, logs.append)
-    assert st.evidence(did) == ev
+    first = {(e["key"], e["value"]) for e in ev if e["source"] == "dns"}
+    scan._sensor_dns_pass(st, dict(net, ctx={"gateway": GW, "cidr": other}))
+    after = st.evidence(did)
+    assert first <= {(e["key"], e["value"]) for e in after if e["source"] == "dns"}
+    assert dns.stored(after, f"servers@{other}")["network"] == other
+    assert dns.stored(after, f"baseline@{other}") == {"dhcp": [ODD[0], "2001:4860:4860::8888"]}
+    # The local pass writes that LAN's own pair too, never the sensor-established one.
+    monkeypatch.setattr(dns, "collect", lambda ctx, global_ok=True: {"servers": [GW], "via": "x"})
+    scan._dns_pass(st, {"gateway": GW, "cidr": other}, None, lambda m: None)
+    final = st.evidence(did)
+    assert first <= {(e["key"], e["value"]) for e in final if e["source"] == "dns"}
+    assert dns.stored(final, f"servers@{other}")["dhcp"] == [GW]
+    # both LANs are still judged, each against its own network
+    nets = {f["data"]["network"] for f in dns.device_findings(final, GW, other)}
+    assert CIDR in nets
 
 
 def test_ask_scrubber_redacts_compressed_ipv6():

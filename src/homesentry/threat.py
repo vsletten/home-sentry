@@ -408,15 +408,10 @@ def assess_device(
             from .gateway import config_findings
 
             findings += config_findings(json.loads(e["value"]))
-        if e["source"] == "dns" and e["key"] == "servers":
-            from . import dns
+    from . import dns
 
-            findings += dns.findings(
-                dns.stored(evidence),
-                dns.stored(evidence, "baseline"),
-                device.get("ip"),
-                device.get("network"),
-            )
+    # one record per LAN this device is the gateway of (a folded router has several)
+    findings += dns.device_findings(evidence, device.get("ip"), device.get("network"))
 
     findings.sort(key=lambda f: SEVERITY_ORDER.index(f["severity"]))
     return findings

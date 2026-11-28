@@ -100,12 +100,19 @@ address outside your LAN (say, a Pi-hole on another VLAN) is unrecognized until 
 finding means "I changed it": the current set becomes the new baseline, and the finding's
 title carries a fingerprint of the set, so accepting one change never silences the next.
 Undo accept only removes the risk acceptance; it does not restore the old DNS baseline.
-One device row represents one MAC and retains its last-seen network. When gateway MACs are
-shared across LANs, DNS watch deliberately skips (and logs) contexts without a matching
-gateway row; only the retained LAN gets DNS evidence, never a mixture of two LANs' baselines.
-The evidence/baseline pair is pinned to that first watched LAN: if the retained device
-network later changes, the other LAN is still skipped, and pinned evidence is not assessed
-or diffed against it. Existing unbound v9 evidence binds on its next successful collection.
+One device can be the gateway of several LANs: a Wi-Fi router whose inner side a sensor
+sees (folded into the router's record as the same box), or one MAC on two LANs. Each LAN
+gets its own record and baseline on that device (the first LAN keeps `dns.servers` /
+`dns.baseline`, pinned to its network; every other LAN gets `dns.servers@<cidr>` /
+`dns.baseline@<cidr>`), and each is judged, diffed and accepted against its own LAN and the
+gateway address stored with it, whatever network or address the device row currently has.
+A sensor lease is recorded only on a gateway the same probe saw, by address and MAC (for a
+folded router: the device that probe's own fold put the gateway's address and MAC into;
+stored fold evidence alone never counts); otherwise it is skipped, logged
+(`dns: skipping <cidr>: ...`) and listed under the scan's `sensors[].dns_skipped` (or the
+manual import's `dns_skipped`). A local LAN whose gateway row currently sits on another
+network is skipped (and logged) that scan. Existing unbound v9 evidence binds on its next
+successful collection.
 Addresses stay out of event and finding titles (those reach push alerts and the LLM); the
 device page shows them. `homesentry doctor` shows what the sensor reads on this machine.
 The playbook's last step is the one that makes the gateway irrelevant: encrypted DNS
