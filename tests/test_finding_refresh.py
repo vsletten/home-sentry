@@ -108,14 +108,18 @@ def test_accepting_unrecognized_resolver_keeps_its_finding(tmp_path, monkeypatch
     dns.record(store, did, [GW], "dhcp (nmcli)", ["75.75.75.75"], network=CIDR, gateway=GW)
     dns.record(store, did, [GW], "dhcp (nmcli)", [ODD], network=CIDR, gateway=GW)
     threat.run(store, log=lambda _: None)
+    # A sentinel timestamp no reinsertion could produce: SQLite may reuse a deleted max
+    # rowid, so the id alone would not prove the row was left in place.
+    store.db.execute("UPDATE findings SET ts=1 WHERE device_id=?", (did,))
+    store.db.commit()
     (high,) = store.findings(did)
     assert high["severity"] == "high" and high["title"].startswith("DNS points at")
     client = _client(tmp_path, monkeypatch, Store(tmp_path / "inventory.db"))
     key = finding_key(high)
     client.post(f"/device/{did}/accept", data={"fkey": key}, follow_redirects=False)
     # Still raised by the current set (accepted, so the plan files it as accepted), and
-    # republished with the same identity rather than dropped and re-added.
-    assert [f["id"] for f in store.findings(did)] == [high["id"]]
+    # left exactly as published rather than dropped and re-added.
+    assert store.findings(did) == [high]
     assert (did, key) in store.accepted()
 
 
@@ -214,6 +218,9 @@ def test_last_seen_churn_does_not_invalidate_assessment(tmp_path, monkeypatch, o
     store = Store(tmp_path / "inventory.db")
     owner = Store(tmp_path / "inventory.db")
     did = _router(store)
+    # A controlled starting value, so the churn below changes it on any clock resolution.
+    store.db.execute("UPDATE devices SET last_seen=1, online=0 WHERE id=?", (did,))
+    store.db.commit()
     assess = threat.assess_device
     calls = []
 
@@ -226,4 +233,6 @@ def test_last_seen_churn_does_not_invalidate_assessment(tmp_path, monkeypatch, o
     monkeypatch.setattr(threat, "assess_device", interleave)
     assert threat.run(store, log=lambda _: None) == {"high": 1}
     assert len(calls) == 1
-    assert store.device(did)["last_seen"] != calls[0]["last_seen"]
+    assert calls[0]["last_seen"] == 1 and calls[0]["online"] == 0
+    now = store.device(did)
+    assert now is not None and now["last_seen"] > 1 and now["online"] == 1
