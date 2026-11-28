@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -63,6 +65,7 @@ class Store:
         self.path = str(path)
         self.db = sqlite3.connect(self.path, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
+        self._write_lock = threading.Lock()  # update_evidence's transactions, across threads
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.executescript(SCHEMA)
         cols = {r["name"] for r in self.db.execute("PRAGMA table_info(devices)")}
@@ -221,6 +224,44 @@ class Store:
             (device_id, source, key),
         )
         self.db.commit()
+
+    def update_evidence(
+        self,
+        device_id: int,
+        source: str,
+        fn: Callable[[list[dict[str, Any]]], dict[str, str] | None],
+    ) -> dict[str, str] | None:
+        """Read-modify-write of one device's evidence as a single IMMEDIATE transaction.
+
+        `fn` gets the device's evidence rows and returns {key: value} to store under `source`
+        (each key's old rows are replaced), or None to change nothing. Another process (a CLI
+        scan beside the web app) cannot write between the read and the write, two calls on
+        this Store never interleave, and a crash leaves either the old rows or the new ones,
+        never a deleted key without its replacement."""
+        with self._write_lock:
+            if self.db.in_transaction:  # another method's statement, committed by it anyway
+                self.db.commit()
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                values = fn(self.evidence(device_id))
+                if values is None:
+                    self.db.rollback()
+                    return None
+                now = time.time()
+                for key, value in values.items():
+                    self.db.execute(
+                        "DELETE FROM evidence WHERE device_id=? AND source=? AND key=?",
+                        (device_id, source, key),
+                    )
+                    self.db.execute(
+                        "INSERT INTO evidence(device_id, source, key, value, ts) VALUES(?,?,?,?,?)",
+                        (device_id, source, key, value, now),
+                    )
+                self.db.commit()
+                return values
+            except BaseException:
+                self.db.rollback()
+                raise
 
     def evidence(self, device_id: int) -> list[dict[str, Any]]:
         rows = self.db.execute(

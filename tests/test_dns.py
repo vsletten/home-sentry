@@ -77,12 +77,12 @@ def test_parsers_per_os_tool():
         "2001:558:feed::2",
     ]
     assert dns.parse_resolvectl(RESOLVECTL, "eth0") == ["10.99.0.1", "2001:558:feed::1"]
-    assert dns.parse_resolvectl(RESOLVECTL, "nope") == [
-        "10.99.0.1",
-        "2001:558:feed::1",
-        "1.1.1.1",
-        "100.100.100.100",
-    ]
+    # another link's resolver (a VPN, a second NIC) is never this LAN's
+    assert dns.parse_resolvectl(RESOLVECTL, "nope") == []
+    # no per-link servers: the global ones, unless the caller is a secondary LAN
+    glob = "Global: 10.99.0.1 75.75.75.75\nLink 2 (eth0):\nLink 3 (wg0): 10.200.0.1\n"
+    assert dns.parse_resolvectl(glob, "eth0") == ["10.99.0.1", "75.75.75.75"]
+    assert dns.parse_resolvectl(glob, "eth0", global_ok=False) == []
     assert dns.parse_resolv_conf(RESOLV_STUB) == []  # stub => ask resolvectl instead
     assert dns.parse_resolv_conf(RESOLV_REAL) == ["10.99.0.1", "75.75.75.75"]
     assert dns.parse_ipconfig_packet(IPCONFIG) == ["10.99.0.1", "75.75.75.75"]
@@ -123,6 +123,23 @@ def test_classification_and_wording():
     )
     assert dns.describe([], GW, CIDR) == "none"
     assert dns.fingerprint(["b", "a"]) == dns.fingerprint(["a", "b"]) != dns.fingerprint(["a"])
+    # the parts are kept apart: moving an address from DHCP to upstream is a new state
+    assert dns.fingerprint(["a"], ["b"]) != dns.fingerprint(["b"], ["a"])
+    assert dns.fingerprint(["a", "b"]) != dns.fingerprint(["a"], ["b"])
+
+
+def test_one_spelling_per_address_and_empty_fields_are_not_resolvers():
+    assert dns.classify("2001:4860:4860:0:0:0:0:8888")[1] == "Google"
+    assert dns.classify("2001:4860:4860::8888".upper())[1] == "Google"
+    assert dns.classify("fd00:0::1", "FD00::1")[0] == "gateway"
+    assert dns.classify("::")[0] == dns.classify("0.0.0.0")[0] == "invalid"
+    assert dns._clean(["2001:558:FEED::1", "2001:558:feed:0::1", "::", "fe80::1%en0"]) == [
+        "2001:558:feed::1",
+        "fe80::1",
+    ]
+    # a stored set re-read in another spelling is the same set: no change, no finding
+    cur = {"dhcp": [GW], "upstream": ["2001:558:feed::1"], "via": "x"}
+    assert dns.findings(cur, {"dhcp": [GW], "upstream": ["2001:558:feed::1"]}, GW, CIDR) == []
 
 
 def test_normal_house_has_no_finding_and_unknown_resolver_alarms_on_first_sight():
@@ -138,6 +155,9 @@ def test_normal_house_has_no_finding_and_unknown_resolver_alarms_on_first_sight(
     via_dhcp = {"dhcp": [ODD[0]], "upstream": [], "via": "dhcp (nmcli)"}
     (g,) = dns.findings(via_dhcp, None, GW, CIDR)
     assert "every device" in g["detail"] and g["title"] != f["title"]  # per-set fingerprint
+    # same stranger, but the rest of the state moved: a new finding, not the accepted one
+    moved = dict(hijacked, dhcp=["1.1.1.1"])
+    assert dns.findings(moved, hijacked, GW, CIDR)[0]["title"] != f["title"]
 
 
 def test_change_to_recognized_resolvers_is_medium_and_keyed_per_set():
@@ -175,6 +195,76 @@ def test_record_keeps_unread_parts_and_baselines_each_part_once(tmp_path):
     assert len([e for e in st.evidence(did) if e["source"] == "dns"]) == 2  # one row per key
     dns.rebaseline(st, did)
     assert dns.stored(st.evidence(did), "baseline") == {"dhcp": [GW], "upstream": ["1.1.1.1"]}
+
+
+def test_rebaseline_only_blesses_the_set_the_owner_saw(tmp_path):
+    st = Store(tmp_path / "t.db")
+    did = st.upsert_seen("00:11:22:00:00:01", GW, None, "Technicolor", network=CIDR)
+    dns.record(st, did, dhcp=[GW], via="dhcp (nmcli)", upstream=["75.75.75.75"])
+    dns.record(st, did, dhcp=[GW], via="dhcp (nmcli)", upstream=[ODD[0]])  # page drawn now
+    seen = dns.findings(
+        dns.stored(st.evidence(did)), dns.stored(st.evidence(did), "baseline"), GW, CIDR
+    )
+    fk = watch.finding_key(seen[0])
+    dns.record(st, did, dhcp=[GW], via="dhcp (nmcli)", upstream=[ODD[1]])  # scan in between
+    assert dns.rebaseline(st, did, fk, GW, CIDR) is False  # the click was for the old set
+    assert dns.stored(st.evidence(did), "baseline")["upstream"] == ["75.75.75.75"]
+    now = dns.findings(
+        dns.stored(st.evidence(did)), dns.stored(st.evidence(did), "baseline"), GW, CIDR
+    )
+    assert dns.rebaseline(st, did, watch.finding_key(now[0]), GW, CIDR) is True
+    assert dns.stored(st.evidence(did), "baseline")["upstream"] == [ODD[1]]
+
+
+def test_evidence_update_is_one_transaction(tmp_path):
+    st = Store(tmp_path / "t.db")
+    did = st.upsert_seen("00:11:22:00:00:01", GW, None, "Technicolor", network=CIDR)
+    dns.record(st, did, dhcp=[GW], via="dhcp (nmcli)", upstream=None)
+    before = st.evidence(did)
+
+    def boom(ev):
+        st.db.execute("DELETE FROM evidence WHERE device_id=? AND source='dns'", (did,))
+        raise RuntimeError("killed mid-write")
+
+    with pytest.raises(RuntimeError):
+        st.update_evidence(did, "dns", boom)
+    assert st.evidence(did) == before  # nothing half-written: the delete rolled back
+    assert st.update_evidence(did, "dns", lambda ev: None) is None
+    assert st.evidence(did) == before
+
+
+def test_secondary_lan_reads_only_its_own_interface(monkeypatch):
+    from homesentry import scan
+
+    calls = []
+
+    def run(cmd, timeout=30):
+        calls.append(cmd[0])
+        return {"nmcli": "", "resolvectl": "Global: 1.1.1.1\nLink 4 (eth1):\n"}.get(cmd[0])
+
+    monkeypatch.setattr(netinfo, "platform", lambda: "linux")
+    assert dns.collect({"iface": "eth1"}, run=run, global_ok=False) is None
+    assert calls == ["nmcli", "resolvectl"]  # and never /etc/resolv.conf
+    assert dns.collect({"iface": "eth1"}, run=run)["servers"] == ["1.1.1.1"]
+
+    seen = []
+    monkeypatch.setattr(
+        dns, "collect", lambda ctx, run=None, global_ok=True: seen.append((ctx["iface"], global_ok))
+    )
+
+    class St:
+        def devices(self):
+            return [{"id": 1, "ip": GW, "mac": "m"}, {"id": 2, "ip": "10.98.0.1", "mac": "n"}]
+
+    scan._dns_pass(St(), {"iface": "eth0", "gateway": GW, "cidr": CIDR}, None, print)
+    scan._dns_pass(
+        St(),
+        {"iface": "eth1", "gateway": "10.98.0.1", "cidr": "10.98.0.0/24"},
+        None,
+        print,
+        primary=False,
+    )
+    assert seen == [("eth0", True), ("eth1", False)]
 
 
 def test_threat_pass_reads_the_evidence_and_wizard_never_sees_it(tmp_path):
@@ -262,7 +352,7 @@ def house(tmp_path, monkeypatch):
     monkeypatch.setattr(intel, "nvd_product", lambda *a, **k: [])
     monkeypatch.setattr(intel, "eol_cycles", lambda p: [])
     lease = {"servers": [GW], "via": "dhcp (nmcli)"}
-    monkeypatch.setattr(dns, "collect", lambda ctx, run=None: lease)
+    monkeypatch.setattr(dns, "collect", lambda ctx, run=None, global_ok=True: lease)
     return Store(tmp_path / "inventory.db"), lease
 
 
@@ -319,6 +409,16 @@ def test_scan_records_baseline_then_change_then_accept_rebaselines(house):
 
     snap = json.dumps(agent.snapshot(st))
     assert ODD[1] not in snap and "DNS points at" in snap
+
+
+def test_ask_scrubber_redacts_compressed_ipv6():
+    from homesentry import agent
+
+    for ip in ("2606:4700:4700::1111", "2001:db8::1", "::ffff:192.0.2.1", "fe80::1%en0", "::1"):
+        out = agent.scrub(f"Unrecognized: {ip}. DHCP list read via x")
+        assert ip.split("%")[0] not in out and "[ipv6]. DHCP" in out, out
+    assert agent.scrub("at 2001:db8::1, then") == "at [ipv6], then"
+    assert agent.scrub("at 10:30:45 the port 8080 opened") == "at 10:30:45 the port 8080 opened"
 
 
 def test_gateway_pass_feeds_upstream_into_the_dns_record(house, monkeypatch):

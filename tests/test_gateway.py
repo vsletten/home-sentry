@@ -205,7 +205,38 @@ def test_optional_page_missing_on_older_firmware_is_not_fatal():
     client = httpx.Client(base_url="https://gw", transport=httpx.MockTransport(handler))
     cfg = gateway.RdkbReader("gw", client=client).read("admin", "pw")
     assert cfg["model"] == "CGA0000COM" and cfg["wan_dns"] == []
+    assert "optional_failed" not in cfg  # a page this firmware lacks is not a failure
     assert log[-1] == "home_loggedout.jst"
+
+
+def test_optional_page_that_fails_this_time_is_reported_and_unknown():
+    def handler(req: httpx.Request):
+        path = req.url.path.lstrip("/")
+        if req.method == "POST":
+            return httpx.Response(302, headers={"location": "at_a_glance.jst"})
+        if path == "":
+            return httpx.Response(200, text=LOGIN_PAGE)
+        if path == "home_loggedout.jst":
+            return httpx.Response(200, text="bye")
+        if path == "network_setup.jst":
+            return httpx.Response(500, text="busy")
+        return httpx.Response(200, text=PAGES[path])
+
+    client = httpx.Client(base_url="https://gw", transport=httpx.MockTransport(handler))
+    cfg = gateway.RdkbReader("gw", client=client).read("admin", "pw")
+    assert cfg["model"] == "CGA0000COM"
+    assert cfg["wan_dns"] is None  # unknown this scan: the DNS watch keeps the old set
+    assert "HTTP 500" in cfg["optional_failed"]["network_setup.jst"]
+
+
+def test_wan_dns_skips_placeholders_and_uses_one_spelling():
+    h = (
+        field("Primary DNS Server (IPv4)", "0.0.0.0")
+        + field("Secondary DNS Server (IPv4)", "75.75.75.75")
+        + field("Primary DNS Server (IPv6)", "2001:0558:FEED:0:0:0:0:1")
+        + field("Secondary DNS Server (IPv6)", "::")
+    )
+    assert gateway.parse_wan_dns(h) == ["75.75.75.75", "2001:558:feed::1"]
 
 
 def test_login_failure_is_one_attempt_and_no_password_in_error():

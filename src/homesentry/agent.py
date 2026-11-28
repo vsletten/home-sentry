@@ -14,6 +14,7 @@ from __future__ import annotations
 import ast
 import datetime as dt
 import html
+import ipaddress
 import json
 import re
 import time
@@ -50,10 +51,25 @@ MAC = re.compile(r"\b[0-9a-f]{2}(?:[:-][0-9a-f]{2}){5}\b", re.I)
 IPV6 = re.compile(r"\b(?:[0-9a-f]{1,4}:){3,7}[0-9a-f]{1,4}\b", re.I)
 EMAIL = re.compile(r"\b[\w.+-]+@[\w-]+\.[\w.]+\b")
 HANDLE = re.compile(r"\[D(\d+)\]")
+# Anything shaped like an IPv6 address, compressed forms included ("2606:4700::1111",
+# "::ffff:192.0.2.1", "fe80::1%en0"); ipaddress decides whether it is one.
+_V6_CANDIDATE = re.compile(r"(?<![\w:.])[0-9a-f.]*:[0-9a-f:.]*:[0-9a-f:.]*(?:%[\w.-]+)?", re.I)
+
+
+def _v6(m: re.Match[str]) -> str:
+    s = m.group(0)
+    tail = ""
+    while s and s[-1] in ".:" and not s.endswith("::"):  # sentence punctuation after it
+        s, tail = s[:-1], s[-1] + tail
+    try:
+        ipaddress.IPv6Address(s.split("%")[0])
+    except ValueError:
+        return m.group(0)
+    return "[ipv6]" + tail
 
 
 def scrub(text: str | None) -> str:
-    t = text or ""
+    t = _V6_CANDIDATE.sub(_v6, text or "")
     for rx, rep in ((MAC, "[mac]"), (EMAIL, "[email]"), (IPV6, "[ipv6]"), (IPV4, "[ip]")):
         t = rx.sub(rep, t)
     return t

@@ -168,15 +168,25 @@ def create_app(store: Store | None = None, llm: LLM | None = None) -> FastAPI:
             },
         )
 
+    def _accept(device_id: int, fkey: str, note: str) -> None:
+        """Accept a finding. A DNS finding also means "I changed it": the set it was raised
+        for becomes the baseline, but only if the stored set still raises exactly this
+        finding (a scan in between may have stored a set the owner never saw). The baseline
+        moves first: if the request dies before the accept lands, the finding is still
+        listed (a high one) or gone because its set is the baseline now (a medium one);
+        neither leaves an accepted key over a baseline the owner moved away from."""
+        if dns.is_dns_fkey(fkey):
+            dev = S().device(device_id) or {}
+            dns.rebaseline(S(), device_id, fkey, dev.get("ip"), dev.get("network"))
+        S().accept_risk(device_id, fkey, note)
+
     @app.post("/plan/accept")
     def plan_accept(key: Annotated[str, Form()], note: Annotated[str, Form()] = ""):
         a = next((a for a in plan.build(S())["actions"] if a["key"] == key), None)
         if a is None:
             raise HTTPException(404)
         for f in a["findings"]:
-            S().accept_risk(f["device_id"], f["fkey"], note)
-            if dns.is_dns_fkey(f["fkey"]):  # "I changed it": the current set is the new normal
-                dns.rebaseline(S(), f["device_id"])
+            _accept(f["device_id"], f["fkey"], note)
         return RedirectResponse("/plan", status_code=303)
 
     @app.post("/plan/unaccept")
@@ -318,9 +328,7 @@ def create_app(store: Store | None = None, llm: LLM | None = None) -> FastAPI:
     def device_accept(
         device_id: int, fkey: Annotated[str, Form()], note: Annotated[str, Form()] = ""
     ):
-        S().accept_risk(device_id, fkey, note)
-        if dns.is_dns_fkey(fkey):  # "I changed it": the current set is the new normal
-            dns.rebaseline(S(), device_id)
+        _accept(device_id, fkey, note)
         return RedirectResponse(f"/device/{device_id}", status_code=303)
 
     @app.post("/device/{device_id}/unaccept")

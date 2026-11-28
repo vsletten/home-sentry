@@ -53,6 +53,10 @@ class GatewayError(RuntimeError):
     pass
 
 
+class PageMissing(GatewayError):
+    """HTTP 404: this firmware does not serve the page (only optional pages tolerate it)."""
+
+
 def load_credentials(path: Path | None = None) -> tuple[str, str] | None:
     path = path or env_path()
     if not path.exists():
@@ -81,6 +85,8 @@ class RdkbReader:
         if page not in PAGES and page not in OPTIONAL_PAGES and page != LOGOUT:
             raise GatewayError(f"refusing non-allowlisted gateway page: {page!r}")
         r = self.c.get(f"/{page}")
+        if r.status_code == 404:
+            raise PageMissing(f"{page}: HTTP 404 (not on this firmware)")
         if r.status_code != 200:
             raise GatewayError(f"{page}: HTTP {r.status_code} (session expired?)")
         return r.text
@@ -100,19 +106,27 @@ class RdkbReader:
 
     def read(self, user: str, password: str) -> dict[str, Any]:
         self.login(user, password)
+        failed: dict[str, str] = {}
         try:
             pages = {p: self._get(p) for p in PAGES}
             for p in OPTIONAL_PAGES:
                 try:
                     pages[p] = self._get(p)
-                except (GatewayError, httpx.HTTPError):
-                    pass
+                except PageMissing:
+                    pass  # older firmware: the page does not exist, nothing to report
+                except (GatewayError, httpx.HTTPError) as e:
+                    failed[p] = str(e) or type(e).__name__  # exists, unreadable this time
         finally:
             try:
                 self._get(LOGOUT)
             except (GatewayError, httpx.HTTPError):
                 pass
-        return parse_all(pages)
+        cfg = parse_all(pages)
+        if failed:
+            cfg["optional_failed"] = failed
+            if "network_setup.jst" in failed:
+                cfg["wan_dns"] = None  # unknown this time, not "no resolvers"
+        return cfg
 
 
 # ---- parsers (pure; tested with synthetic HTML) ------------------------------
@@ -210,11 +224,13 @@ def parse_wan_dns(h: str) -> list[str]:
         if not v:
             continue
         try:
-            ipaddress.ip_address(v)
+            a = ipaddress.ip_address(v.split("%")[0])
         except ValueError:
-            continue  # "-NA-", "::" placeholders
-        if v not in out:
-            out.append(v)
+            continue  # "-NA-" placeholders
+        if a.is_unspecified:
+            continue  # "::" / "0.0.0.0": the field is empty, not a resolver
+        if str(a) not in out:
+            out.append(str(a))  # one spelling per address
     return out
 
 

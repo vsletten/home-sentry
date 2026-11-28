@@ -74,7 +74,7 @@ for _name, _ips in (
     ("Verizon", "71.242.0.12 71.252.0.12"),
 ):
     for _ip in _ips.split():
-        KNOWN[_ip] = _name
+        KNOWN[str(ipaddress.ip_address(_ip))] = _name  # canonical, like everything we compare
 # Resolvers that give every account its own address inside a block
 KNOWN_NETS: list[tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, str]] = [
     (ipaddress.ip_network(n), name)
@@ -92,6 +92,14 @@ TAILSCALE_DNS = "100.100.100.100"
 
 
 # ---- classification (pure) -----------------------------------------------------------
+def canonical(ip: str) -> str | None:
+    """The one textual form of an address (compressed, lowercase IPv6), or None."""
+    try:
+        return str(ipaddress.ip_address(ip.strip().split("%")[0]))
+    except ValueError:
+        return None
+
+
 def classify(ip: str, gateway: str | None = None, cidr: str | None = None) -> tuple[str, str]:
     """-> (class, human name). Classes: gateway, lan, loopback, tailscale, known, reserved,
     public (routable and not recognized: the one that matters), invalid."""
@@ -99,7 +107,10 @@ def classify(ip: str, gateway: str | None = None, cidr: str | None = None) -> tu
         a = ipaddress.ip_address(ip)
     except ValueError:
         return "invalid", "not an address"
-    if gateway and ip == gateway:
+    if a.is_unspecified:  # "::" / "0.0.0.0": an empty field, not a resolver
+        return "invalid", "not an address"
+    ip = str(a)  # one spelling per address: 2001:4860:4860:0::8888 is Google
+    if gateway and ip == canonical(gateway):
         return "gateway", "your gateway"
     if a.is_loopback:
         return "loopback", "this machine"
@@ -141,10 +152,12 @@ def describe(ips: list[str], gateway: str | None = None, cidr: str | None = None
     return " + ".join(f"{n} ({c})" if c > 1 else n for n, c in counts.items())
 
 
-def fingerprint(ips: list[str]) -> str:
-    """Short stable id of a resolver set, for finding titles: accepting one set never
-    accepts the next one, and the title still carries no address."""
-    return hashlib.sha1(",".join(sorted(ips)).encode()).hexdigest()[:6]
+def fingerprint(dhcp: list[str], upstream: list[str] | None = None) -> str:
+    """Short stable id of the whole resolver state (each part as a set, kept apart), for
+    finding titles: accepting one state never accepts the next one, and the title still
+    carries no address."""
+    parts = "|".join(",".join(sorted(set(p))) for p in (dhcp, upstream or []))
+    return hashlib.sha1(parts.encode()).hexdigest()[:6]
 
 
 # ---- parsers (pure; one per OS tool) ----------------------------------------------------
@@ -162,14 +175,20 @@ def parse_nmcli(text: str) -> list[str]:
     return _clean(out)
 
 
-def parse_resolvectl(text: str, iface: str | None = None) -> list[str]:
-    """`resolvectl dns`: 'Link 2 (eth0): 10.0.0.1 ...' per link. The named link, else all."""
+def parse_resolvectl(text: str, iface: str | None = None, global_ok: bool = True) -> list[str]:
+    """`resolvectl dns`: 'Global: ...' then 'Link 2 (eth0): 10.0.0.1 ...' per link. The
+    named link's servers; if it has none, the global ones (when the caller may use them).
+    Never another link's: a VPN's or a second NIC's resolver is not this LAN's."""
     links: dict[str, list[str]] = {}
-    for m in re.finditer(r"^Link \d+ \(([^)]+)\):\s*(.*)$", text, re.M):
-        links[m.group(1)] = m.group(2).split()
-    if iface and iface in links:
-        return _clean(links[iface])
-    return _clean([ip for ips in links.values() for ip in ips])
+    glob: list[str] = []
+    for line in text.splitlines():
+        if m := re.match(r"^Global:\s*(.*)$", line):
+            glob = m.group(1).split()
+        elif m := re.match(r"^Link \d+ \(([^)]+)\):\s*(.*)$", line):
+            links[m.group(1)] = m.group(2).split()
+    if iface and (own := _clean(links.get(iface, []))):
+        return own
+    return _clean(glob) if global_ok else []
 
 
 def parse_resolv_conf(text: str) -> list[str]:
@@ -206,18 +225,19 @@ def parse_scutil(text: str) -> list[str]:
 
 def _clean(ips: list[str]) -> list[str]:
     seen: list[str] = []
-    for ip in ips:
-        ip = ip.strip().strip(",").split("%")[0]  # fe80::1%en0 -> fe80::1
+    for raw in ips:
+        ip = canonical(raw.strip().strip(","))  # fe80::1%en0 -> fe80::1; one spelling
         if ip and classify(ip)[0] != "invalid" and ip not in seen:
             seen.append(ip)
     return seen
 
 
 # ---- collection ----------------------------------------------------------------------
-def collect(ctx: dict[str, str], run=None) -> dict[str, Any] | None:
+def collect(ctx: dict[str, str], run=None, global_ok: bool = True) -> dict[str, Any] | None:
     """The DNS servers this machine was handed for `ctx['iface']`, plus how we learned them.
     'dhcp' sources read the lease itself; the others read what the OS ended up configured
-    with (which the owner may have set by hand)."""
+    with (which the owner may have set by hand). `global_ok=False` (a secondary LAN) uses
+    per-interface sources only: the machine-wide resolver config belongs to the primary one."""
     run = run or netinfo._run
     iface = ctx.get("iface") or ""
     plat = netinfo.platform()
@@ -225,8 +245,10 @@ def collect(ctx: dict[str, str], run=None) -> dict[str, Any] | None:
         out = run(["nmcli", "-t", "-f", "DHCP4.OPTION,DHCP6.OPTION", "device", "show", iface])
         if s := parse_nmcli(out or ""):
             return {"servers": s, "via": "dhcp (nmcli)"}
-        if s := parse_resolvectl(run(["resolvectl", "dns"]) or "", iface):
+        if s := parse_resolvectl(run(["resolvectl", "dns"]) or "", iface, global_ok):
             return {"servers": s, "via": "resolvectl"}
+        if not global_ok:
+            return None
         try:
             text = Path("/etc/resolv.conf").read_text()
         except OSError:
@@ -236,7 +258,7 @@ def collect(ctx: dict[str, str], run=None) -> dict[str, Any] | None:
     elif plat == "darwin":
         if s := parse_ipconfig_packet(run(["ipconfig", "getpacket", iface]) or ""):
             return {"servers": s, "via": "dhcp (ipconfig)"}
-        if s := parse_scutil(run(["scutil", "--dns"]) or ""):
+        if global_ok and (s := parse_scutil(run(["scutil", "--dns"]) or "")):
             return {"servers": s, "via": "scutil"}
     return None
 
@@ -264,35 +286,60 @@ def record(
 ) -> dict[str, Any]:
     """Store what we saw this scan. A part we could not read this time (no gateway read,
     nmcli missing) keeps its previous value: 'unknown right now' is not 'changed'.
-    The first sight of each part becomes its baseline."""
-    ev = store.evidence(device_id)
-    prev = stored(ev) or {}
-    cur = {
-        "dhcp": dhcp if dhcp is not None else prev.get("dhcp") or [],
-        "upstream": upstream if upstream is not None else prev.get("upstream") or [],
-        "via": via or prev.get("via"),
-    }
-    base = stored(ev, "baseline") or {}
-    nb = dict(base)
-    if not nb.get("dhcp") and cur["dhcp"]:
-        nb["dhcp"] = cur["dhcp"]
-    if not nb.get("upstream") and cur["upstream"]:
-        nb["upstream"] = cur["upstream"]
-    if nb != base:
-        store.delete_evidence(device_id, SOURCE, "baseline")
-        store.add_evidence(device_id, SOURCE, "baseline", json.dumps(nb))
-    store.delete_evidence(device_id, SOURCE, "servers")
-    store.add_evidence(device_id, SOURCE, "servers", json.dumps(cur))
+    The first sight of each part becomes its baseline. One transaction (Store.update_evidence):
+    the set and its baseline are replaced together or not at all."""
+    cur: dict[str, Any] = {}
+    # one spelling per address, so a reformatted list is never a "change"
+    dhcp = _clean(dhcp) if dhcp is not None else None
+    upstream = _clean(upstream) if upstream is not None else None
+
+    def update(ev: list[dict[str, Any]]) -> dict[str, str]:
+        prev = stored(ev) or {}
+        cur.update(
+            dhcp=dhcp if dhcp is not None else prev.get("dhcp") or [],
+            upstream=upstream if upstream is not None else prev.get("upstream") or [],
+            via=via or prev.get("via"),
+        )
+        base = stored(ev, "baseline") or {}
+        nb = dict(base)
+        if not nb.get("dhcp") and cur["dhcp"]:
+            nb["dhcp"] = cur["dhcp"]
+        if not nb.get("upstream") and cur["upstream"]:
+            nb["upstream"] = cur["upstream"]
+        out = {"servers": json.dumps(cur)}
+        if nb != base:
+            out["baseline"] = json.dumps(nb)
+        return out
+
+    store.update_evidence(device_id, SOURCE, update)
     return cur
 
 
-def rebaseline(store, device_id: int) -> None:
-    """The owner accepted the current set: it is the new normal."""
-    cur = stored(store.evidence(device_id))
-    if cur:
-        store.delete_evidence(device_id, SOURCE, "baseline")
+def rebaseline(
+    store,
+    device_id: int,
+    fkey: str | None = None,
+    gateway: str | None = None,
+    cidr: str | None = None,
+) -> bool:
+    """The owner accepted the current set: it is the new normal. With `fkey`, only if that
+    accepted finding is still the one the stored set raises: a scan that stored a newer set
+    after the owner's page was drawn must not have that unseen set blessed by the click.
+    Checked and written in one transaction. Returns whether the baseline moved."""
+    from .watch import finding_key  # watch imports this module
+
+    def update(ev: list[dict[str, Any]]) -> dict[str, str] | None:
+        cur = stored(ev)
+        if not cur:
+            return None
+        if fkey is not None:
+            now = findings(cur, stored(ev, "baseline"), gateway, cidr)
+            if fkey not in {finding_key(f) for f in now}:
+                return None
         parts = {k: v for k in ("dhcp", "upstream") if (v := cur.get(k))}
-        store.add_evidence(device_id, SOURCE, "baseline", json.dumps(parts))
+        return {"baseline": json.dumps(parts)}
+
+    return store.update_evidence(device_id, SOURCE, update) is not None
 
 
 def is_dns_fkey(fkey: str) -> bool:
@@ -337,7 +384,7 @@ def findings(
                 "severity": "high",
                 "kind": "config",
                 "title": "DNS points at an unrecognized public resolver "
-                f"(set {fingerprint(unknown)})",
+                f"(set {fingerprint(dhcp, up)})",
                 "detail": (
                     f"{where} {n} address{'es' if n != 1 else ''} that {'are' if n != 1 else 'is'} "
                     "neither your gateway, a device on your LAN, nor a resolver HomeSentry "
@@ -351,7 +398,7 @@ def findings(
             }
         ]
     if base and (parts := changed(cur, base)):
-        fp = fingerprint([*dhcp, "|", *up])
+        fp = fingerprint(dhcp, up)
         what = " and ".join(
             {"dhcp": "what DHCP hands out", "upstream": "where the gateway forwards"}[p]
             for p in parts

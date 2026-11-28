@@ -92,9 +92,13 @@ def _run_scan(store, ports, threats, gateway, log, extra) -> dict[str, Any]:
         if gw:
             upstream_dns = gw.pop("wan_dns", None)
             summary["gateway"] = gw
-    dns_sum = _dns_pass(store, nets_ctx[0] if nets_ctx else None, upstream_dns, log)
-    if dns_sum:
-        summary["dns"] = dns_sum
+    # every LAN this machine is on gets its DHCP lease recorded on that LAN's gateway; the
+    # gateway reader (and so the upstream set) and the machine-wide resolver config belong
+    # to the primary one
+    for i, ctx in enumerate(nets_ctx):
+        dns_sum = _dns_pass(store, ctx, upstream_dns if i == 0 else None, log, primary=i == 0)
+        if dns_sum and i == 0:
+            summary["dns"] = dns_sum
     store.mark_presence(started, networks=scanned)
     if threats:
         from . import threat
@@ -361,13 +365,19 @@ def _gateway_pass(store, ctx, entries, log) -> dict[str, Any] | None:
         f"gateway: {cfg.get('vendor')} {cfg.get('model')} fw {cfg.get('firmware')}; "
         f"{len(cfg['clients'])} DHCP clients, {offline} new offline devices"
     )
+    for page, err in (cfg.get("optional_failed") or {}).items():
+        # e.g. the WAN page: its DNS servers keep their previous value, so say so
+        log(f"gateway: could not read {page} this scan ({err}); keeping its previous data")
+    if cfg.get("optional_failed"):
+        summary["optional_failed"] = sorted(cfg["optional_failed"])
     return summary
 
 
-def _dns_pass(store, ctx, upstream, log) -> dict[str, Any] | None:
+def _dns_pass(store, ctx, upstream, log, primary: bool = True) -> dict[str, Any] | None:
     """Record which DNS servers this LAN is told to use (DHCP) and, when the gateway was
     read this scan, which ones the gateway forwards to. Both live on the gateway's device
-    record; the first sight is the baseline, changes become events and findings."""
+    record; the first sight is the baseline, changes become events and findings. A
+    secondary LAN reads only its own interface's lease, never the machine-wide config."""
     from . import dns
 
     if not ctx or not ctx.get("gateway"):
@@ -375,9 +385,10 @@ def _dns_pass(store, ctx, upstream, log) -> dict[str, Any] | None:
     gw = next((d for d in store.devices() if d["ip"] == ctx["gateway"] and d["mac"]), None)
     if gw is None:
         return None
-    got = dns.collect(ctx)
+    got = dns.collect(ctx, global_ok=primary)
     if got is None and upstream is None:
-        log("dns: could not read this machine's DNS servers (no nmcli/resolvectl/ipconfig?)")
+        if primary:
+            log("dns: could not read this machine's DNS servers (no nmcli/resolvectl/ipconfig?)")
         return None
     cur = dns.record(
         store,

@@ -112,7 +112,7 @@ def collect(
                 "ptr": ptr.get(ip),
                 "sightings": sorted({tuple(s) for s in sights}),
             }
-        lease = _timed(errors, timings, f"{tag}:dns", lambda c=ctx: dns.collect(c), None)
+        lease = _timed(errors, timings, f"{tag}:dns_lease", lambda c=ctx: dns.collect(c), None)
         out["networks"].append(
             ctx
             | {
