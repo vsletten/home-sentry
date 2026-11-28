@@ -213,21 +213,48 @@ def test_unsighted_folded_gateway_is_skipped_visibly(house, ingestion):
     assert _dns_rows(st, router["id"]) == before
 
 
-def test_folded_gateway_requires_exactly_one_matching_fold(tmp_path):
+def test_folded_gateway_is_only_this_probes_fold(tmp_path):
     st = Store(tmp_path / "t.db")
     a = st.upsert_seen(ROUTER_LAN_MAC, ROUTER, None, "V", network=LAN)
-    b = st.upsert_seen("e4:d1:24:00:10:a0", "10.99.0.3", None, "V", network=LAN)
     net = {"ctx": {"gateway": WIFI_GW, "cidr": WIFI}, "neigh": {WIFI_GW: ROUTER_WIFI_MAC}}
-    assert scan._folded_gateway(st, net) is None  # no fold recorded
+    # stored fold evidence is history: it never names this LAN's gateway by itself
     st.add_evidence(a, "sensor", "routes_network", WIFI)
-    assert scan._folded_gateway(st, net) is None  # a route alone names no gateway
     st.add_evidence(a, "sensor", "inner_address", f"{WIFI_GW} ({ROUTER_WIFI_MAC})")
-    assert scan._folded_gateway(st, net)["id"] == a
-    other_mac = dict(net, neigh={WIFI_GW: "e4:d1:24:00:10:91"})
-    assert scan._folded_gateway(st, other_mac) is None  # a replaced inner side: not this one
-    st.add_evidence(b, "sensor", "routes_network", WIFI)
-    st.add_evidence(b, "sensor", "inner_address", f"{WIFI_GW} ({ROUTER_WIFI_MAC})")
-    assert scan._folded_gateway(st, net) is None  # ambiguous: never guess
+    assert scan._folded_gateway(st, net) is None
+    assert (
+        scan._folded_gateway(st, dict(net, gateway_fold=(WIFI_GW, ROUTER_WIFI_MAC, a)))["id"] == a
+    )
+    # a fold of another address or MAC than this probe's gateway sighting is not this LAN's
+    other = dict(net, gateway_fold=(WIFI_GW, "e4:d1:24:00:10:91", a))
+    assert scan._folded_gateway(st, other) is None
+    unseen = dict(net, neigh={}, gateway_fold=(WIFI_GW, ROUTER_WIFI_MAC, a))
+    assert scan._folded_gateway(st, unseen) is None
+    st.retire(a)
+    assert scan._folded_gateway(st, dict(net, gateway_fold=(WIFI_GW, ROUTER_WIFI_MAC, a))) is None
+
+
+def test_stale_fold_does_not_redirect_a_reused_gateway(house):
+    """The sensor LAN's gateway is no longer folded into the router (here: it is its own
+    device on that LAN, sighted by IP+MAC), though the router keeps the old fold evidence."""
+    st, _, probes = house
+    lease = {"servers": ["8.8.8.8"], "via": "dhcp (ipconfig)"}
+    probes[:] = [_probe(lease)]
+    scan.run_scan(st, gateway=False, log=lambda m: None)
+    router = _dev(st, ROUTER_LAN_MAC)
+    before = _dns_rows(st, router["id"])
+    # A probe whose gateway sighting was not folded into the router this time (here: the
+    # network was not applied through _alias at all) must not reach the router through its
+    # persisted routes_network/inner_address evidence.
+    net = sensors.networks_from_probe(_probe(dict(lease, servers=["9.9.9.9"])), "test-mini")[0]
+    assert (
+        scan._sensor_dns_pass(st, net, lambda m: None) == "no gateway device sighted for this LAN"
+    )
+    assert _dns_rows(st, router["id"]) == before
+    # the same address and MAC, now its own device on the sensor LAN, gets the lease there
+    own = st.upsert_seen(ROUTER_WIFI_MAC, WIFI_GW, None, "V", network=WIFI)
+    assert scan._sensor_dns_pass(st, net, lambda m: None) is None
+    assert _dns_rows(st, router["id"]) == before
+    assert dns.stored(st.evidence(own))["dhcp"] == ["9.9.9.9"]
 
 
 def test_same_set_on_two_lans_of_one_device_raises_two_findings(tmp_path):
@@ -259,3 +286,94 @@ def test_same_set_on_two_lans_of_one_device_raises_two_findings(tmp_path):
     left = dns.device_findings(st2.evidence(did), ROUTER, LAN)
     assert [f["data"]["network"] for f in left] == [LAN]
     assert dns.stored(st2.evidence(did), "baseline") == {"dhcp": ["8.8.8.8"]}
+
+
+def test_web_accept_rebaselines_only_the_sensor_lan(house):
+    from fastapi.testclient import TestClient
+
+    from homesentry.web.app import create_app
+
+    st, lan_gw, probes = house
+    lan_gw_mac = MODEM_MAC if lan_gw == MODEM else ROUTER_LAN_MAC
+    lease = {"servers": ["8.8.8.8"], "via": "dhcp (ipconfig)"}
+    for servers in (["8.8.8.8"], ["9.9.9.9"]):
+        lease["servers"] = servers
+        scan.ingest_probe(st, _probe(lease), "test-mini", log=lambda m: None)
+    router = _dev(st, ROUTER_LAN_MAC)
+    (f,) = [f for f in st.findings(router["id"]) if "DNS resolvers changed" in f["title"]]
+    fk = watch.finding_key(f)
+    client = TestClient(create_app(st))
+    r = client.post(f"/device/{router['id']}/accept", data={"fkey": fk, "note": "mine"})
+    assert r.status_code == 200
+    assert (router["id"], fk) in st.accepted()
+    assert _lan_record(st, ROUTER_LAN_MAC, WIFI)["base"] == {"dhcp": ["9.9.9.9"]}
+    assert _lan_record(st, lan_gw_mac, LAN)["base"] == {"dhcp": [lan_gw]}
+
+
+def test_every_lan_record_keeps_its_own_gateway_address(tmp_path, monkeypatch):
+    st = Store(tmp_path / "t.db")
+    mac = "00:11:22:00:00:01"
+    did = st.upsert_seen(mac, MODEM, None, "V", network=LAN)
+    monkeypatch.setattr(
+        dns, "collect", lambda ctx, global_ok=True: {"servers": [MODEM], "via": "x"}
+    )
+    scan._dns_pass(st, {"gateway": MODEM, "cidr": LAN, "iface": "eth0"}, None, lambda m: None)
+    assert dns.stored(st.evidence(did))["gateway"] == MODEM
+    # the same MAC is later seen on another LAN under another address
+    st.upsert_seen(mac, "10.98.0.1", None, "V", network="10.98.0.0/24")
+    (rec,) = dns.records(st.evidence(did), "10.98.0.1", "10.98.0.0/24")
+    assert (rec["network"], rec["gateway"]) == (LAN, MODEM)
+    assert dns.describe(rec["cur"]["dhcp"], rec["gateway"], rec["network"]) == "your gateway"
+
+
+@pytest.mark.parametrize("caller", ["web", "cli", "outside"])
+def test_standalone_threat_pass_is_serialized_with_scans(tmp_path, monkeypatch, caller):
+    """A threat pass replaces every device's findings: one interleaved with a scan could
+    write back an assessment of the evidence it read before the scan's new DNS set."""
+    from homesentry import cli, outside
+
+    monkeypatch.setenv("HOMESENTRY_HOME", str(tmp_path))
+    st = Store(tmp_path / "inventory.db")
+    held = []
+
+    def fake_run(store, log=print):
+        try:
+            with watch.scan_lock():
+                held.append(False)
+        except watch.ScanBusy:
+            held.append(True)
+        return {}
+
+    monkeypatch.setattr(threat, "run", fake_run)
+    if caller == "web":
+        import time
+
+        from fastapi.testclient import TestClient
+
+        from homesentry.web.app import create_app
+
+        app = create_app(st)
+        assert TestClient(app).post("/threats").status_code == 200
+        for _ in range(100):
+            if held and not app.state.scan["running"]:
+                break
+            time.sleep(0.02)
+    elif caller == "cli":
+        monkeypatch.setattr(cli, "Store", lambda *a, **k: st, raising=False)
+        cli.main(["threats"])
+    else:
+        monkeypatch.setattr(outside, "load_conf", lambda: {})
+        from homesentry import discover
+
+        monkeypatch.setattr(discover, "lan_contexts", lambda: [])
+        outside.run_and_record(st, log=lambda m: None)
+    assert held == [True]  # the pass ran while holding the scan lock
+    # and a pass that meets a running scan is skipped, never interleaved
+    held.clear()
+    with watch.scan_lock():
+        if caller == "cli":
+            cli.main(["threats"])
+        elif caller == "outside":
+            with pytest.raises(watch.ScanBusy):
+                outside.run_and_record(st, log=lambda m: None)
+    assert held == []

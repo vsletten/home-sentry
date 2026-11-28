@@ -220,6 +220,8 @@ def _alias(store, net, ip, mac, sensor_macs) -> int | None:
             if sensors.same_box(d["mac"], mac):
                 store.add_evidence(d["id"], "sensor", "routes_network", ctx["cidr"])
                 store.add_evidence(d["id"], "sensor", "inner_address", f"{ip} ({mac})")
+                # this probe's fold, for the DNS pass: persisted fold evidence is history
+                net["gateway_fold"] = (ip, mac, d["id"])
                 return d["id"]
     return None
 
@@ -447,14 +449,12 @@ def _sensor_dns_pass(store, net, log=print) -> str | None:
         log("dns: ignoring sensor DNS block without valid resolvers; keeping previous evidence")
         return "no valid resolvers"
     gw = _dns_gateway(store, net["ctx"])
-    gateway_ip = None
     # A sensor may read its lease even when ARP misses a replaced gateway. Do not attach
     # that observation to a stale stored gateway solely because the address was reused.
     if gw is None or net.get("neigh", {}).get(gw["ip"]) != gw["mac"]:
         # the router behind the modem: its inner side was folded into its own record
         # (_alias), so this LAN's gateway is that device, named by this sighting
         gw = _folded_gateway(store, net)
-        gateway_ip = net["ctx"].get("gateway")
     if gw is None:
         log(
             f"dns: skipping {cidr}: no gateway device for this LAN was seen in this probe "
@@ -470,27 +470,24 @@ def _sensor_dns_pass(store, net, log=print) -> str | None:
         upstream=None,
         lease_servers=got.get("lease_servers"),
         network=cidr,
-        gateway=gateway_ip,
+        # this LAN's gateway address, kept with its record: the device's own address can
+        # be another LAN's (a folded router) or move with a later sighting
+        gateway=net["ctx"].get("gateway"),
     )
     return None
 
 
 def _folded_gateway(store, net) -> dict[str, Any] | None:
-    """The device this LAN's gateway was folded into (scan._alias: a router's inner side,
-    same box as a device on another LAN), if this probe saw that gateway address with the
-    exact MAC the fold recorded. Exactly one such device, or none: never a guess."""
-    ctx = net["ctx"]
-    ip, cidr = ctx.get("gateway"), ctx.get("cidr")
-    mac = net.get("neigh", {}).get(ip) if ip else None
-    if not mac:
+    """The device this LAN's gateway was folded into while applying THIS probe (_alias: a
+    router's inner side, same box as a device on another LAN), if the fold was of the
+    gateway address and MAC this probe saw. Stored fold evidence alone never counts: it is
+    history, and a reused address must not send a lease to a box that no longer routes it."""
+    ip = net["ctx"].get("gateway")
+    fold = net.get("gateway_fold")
+    if not ip or not fold or fold[:2] != (ip, net.get("neigh", {}).get(ip)):
         return None
-    want = {("sensor", "routes_network", cidr), ("sensor", "inner_address", f"{ip} ({mac})")}
-    hits = [
-        d
-        for d in store.devices()
-        if want <= {(e["source"], e["key"], e["value"]) for e in store.evidence(d["id"])}
-    ]
-    return hits[0] if len(hits) == 1 else None
+    dev = store.device(fold[2])
+    return dev if dev and not dev.get("retired") else None
 
 
 def _dns_pass(store, ctx, upstream, log, primary: bool = True) -> dict[str, Any] | None:
@@ -525,6 +522,7 @@ def _dns_pass(store, ctx, upstream, log, primary: bool = True) -> dict[str, Any]
         upstream=upstream,
         lease_servers=got.get("lease_servers") if got else None,
         network=ctx.get("cidr"),
+        gateway=ctx.get("gateway"),
     )
     said = dns.describe(cur["dhcp"], ctx["gateway"], ctx["cidr"])
     up = dns.describe(cur["upstream"], ctx["gateway"], ctx["cidr"]) if cur["upstream"] else None

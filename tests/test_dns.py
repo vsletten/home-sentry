@@ -549,6 +549,7 @@ def test_sensor_dns_baseline_change_and_unread_lease(house, monkeypatch, ingesti
         "upstream": upstream,
         "via": "dhcp (ipconfig)",
         "network": CIDR,
+        "gateway": GW,
     }
     assert not [e for e in st.events() if e["kind"] == "dns_changed"]
 
@@ -764,7 +765,7 @@ def test_sensor_dns_selects_newest_gateway_on_exact_network(monkeypatch):
                 "upstream": None,
                 "lease_servers": None,
                 "network": CIDR,
-                "gateway": None,
+                "gateway": GW,
             },
         )
     ]

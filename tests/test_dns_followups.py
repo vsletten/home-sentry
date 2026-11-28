@@ -120,6 +120,7 @@ def test_shared_gateway_mac_keeps_one_record_per_lan(tmp_path, monkeypatch):
         "upstream": [],
         "via": "x",
         "network": second["cidr"],
+        "gateway": second["gateway"],
     }
     # The pinned evidence pair is never repurposed when sightings later retain another LAN:
     # that LAN gets its own pair, and both stay watched whatever the device's network is.
@@ -135,6 +136,7 @@ def test_shared_gateway_mac_keeps_one_record_per_lan(tmp_path, monkeypatch):
         "upstream": ["8.8.8.8"],
         "via": "x",
         "network": first["cidr"],
+        "gateway": first["gateway"],
     }
     snap = watch.snapshot(st)["dns"]
     assert {(v["device_id"], v["network"]) for v in snap.values()} == {

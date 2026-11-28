@@ -104,10 +104,11 @@ One device can be the gateway of several LANs: a Wi-Fi router whose inner side a
 sees (folded into the router's record as the same box), or one MAC on two LANs. Each LAN
 gets its own record and baseline on that device (the first LAN keeps `dns.servers` /
 `dns.baseline`, pinned to its network; every other LAN gets `dns.servers@<cidr>` /
-`dns.baseline@<cidr>`), and each is judged, diffed and accepted against its own LAN and
-gateway, whatever network the device row currently retains. A sensor lease is recorded only
-on a gateway the same probe saw, by address and MAC (for a folded router: the exact inner
-address and MAC the fold recorded, on exactly one device); otherwise it is skipped, logged
+`dns.baseline@<cidr>`), and each is judged, diffed and accepted against its own LAN and the
+gateway address stored with it, whatever network or address the device row currently has.
+A sensor lease is recorded only on a gateway the same probe saw, by address and MAC (for a
+folded router: the device that probe's own fold put the gateway's address and MAC into;
+stored fold evidence alone never counts); otherwise it is skipped, logged
 (`dns: skipping <cidr>: ...`) and listed under the scan's `sensors[].dns_skipped` (or the
 manual import's `dns_skipped`). A local LAN whose gateway row currently sits on another
 network is skipped (and logged) that scan. Existing unbound v9 evidence binds on its next

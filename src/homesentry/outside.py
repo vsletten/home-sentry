@@ -280,7 +280,10 @@ def run_and_record(store, log=print, rethreat: bool = True) -> dict[str, Any]:
             log(f"outside-in: InternetDB lookup failed: {e}")
 
     if rethreat:  # the watch loop runs the threat pass itself right after
-        threat.run(store, log=log)
+        from .watch import scan_lock
+
+        with scan_lock():  # a scan replaces findings too: never interleave the two
+            threat.run(store, log=log)
     return out
 
 
