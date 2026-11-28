@@ -378,7 +378,10 @@ def findings(
         return []
     dhcp, up = cur.get("dhcp") or [], cur.get("upstream") or []
     via = cur.get("via") or "this machine"
-    source = f"DHCP list read via {via}" + (
+    # nmcli/ipconfig read the DHCP lease itself; resolvectl/resolv.conf/scutil read what this
+    # machine ended up configured with, which may be its own setting or a VPN's
+    lease = via.startswith("dhcp")
+    source = f"{'DHCP' if lease else 'Resolver'} list read via {via}" + (
         "; upstream list from the gateway's WAN status page." if up else "."
     )
     u_dhcp, u_up = unrecognized(dhcp, gateway, cidr), unrecognized(up, gateway, cidr)
@@ -388,19 +391,25 @@ def findings(
         def n_addr(n: int) -> str:
             return f"{n} address{'es' if n != 1 else ''}"
 
+        said = (
+            f"DHCP tells every device in the house to resolve names at {n_addr(len(u_dhcp))}."
+            if lease
+            else f"This machine is set to resolve names at {n_addr(len(u_dhcp))} (from its "
+            "own resolver config: maybe what DHCP handed out, maybe a manual or VPN setting)."
+        )
         where = " ".join(
             s
             for s in (
-                f"DHCP tells every device in the house to resolve names at {n_addr(len(u_dhcp))}."
-                if u_dhcp
-                else "",
+                said if u_dhcp else "",
                 f"The gateway forwards every DNS query to {n_addr(len(u_up))}." if u_up else "",
             )
             if s
         )
         return [
             {
-                "severity": "high",
+                # high when the house is affected for sure (the lease, or the gateway itself);
+                # one machine's own config is worth a look, not an alarm
+                "severity": "high" if u_up or lease else "medium",
                 "kind": "config",
                 "title": f"DNS points at an unrecognized resolver (set {fingerprint(dhcp, up)})",
                 "detail": (
@@ -411,7 +420,12 @@ def findings(
                     "This is exactly what a DNS-hijacked router looks like: whoever runs that "
                     "resolver decides where 'mybank.com' goes. If you set it yourself, accept "
                     "this finding and it becomes the expected set. "
-                    + (f"Unrecognized in DHCP: {', '.join(u_dhcp)}. " if u_dhcp else "")
+                    + (
+                        f"Unrecognized in {'DHCP' if lease else 'this machine'}'s list: "
+                        f"{', '.join(u_dhcp)}. "
+                        if u_dhcp
+                        else ""
+                    )
                     + (f"Unrecognized upstream: {', '.join(u_up)}. " if u_up else "")
                     + source
                 ),

@@ -167,8 +167,16 @@ def test_normal_house_has_no_finding_and_unknown_resolver_alarms_on_first_sight(
     (b,) = dns.findings(both, None, GW, CIDR)
     assert "resolve names at 1 address." in b["detail"]
     assert "forwards every DNS query to 1 address." in b["detail"]
-    assert f"Unrecognized in DHCP: {ODD[0]}." in b["detail"]
+    assert f"Unrecognized in DHCP's list: {ODD[0]}." in b["detail"]
     assert f"Unrecognized upstream: {ODD[1]}." in b["detail"]
+    # read from this machine's own resolver config (not the lease): not blamed on DHCP and
+    # not a household alarm, since a manual or VPN resolver looks the same
+    (m,) = dns.findings({"dhcp": [ODD[0]], "upstream": [], "via": "resolv.conf"}, None, GW, CIDR)
+    assert m["severity"] == "medium" and "DHCP tells" not in m["detail"]
+    assert "This machine is set to resolve names at 1 address" in m["detail"]
+    assert "Resolver list read via resolv.conf." in m["detail"]
+    (u,) = dns.findings({"dhcp": [ODD[0]], "upstream": [ODD[1]], "via": "scutil"}, None, GW, CIDR)
+    assert u["severity"] == "high"  # the gateway's own upstream is the house's, wherever read
     # private but outside this LAN (IPv4): unrecognized; a ULA stays the router's own
     assert dns.classify("10.250.0.53", GW, CIDR)[0] == "public"
     assert dns.classify("10.250.0.53")[0] == "lan"  # no LAN known: can't tell
@@ -324,8 +332,10 @@ def test_threat_pass_reads_the_evidence_and_wizard_never_sees_it(tmp_path):
     dns.record(st, did, dhcp=[GW], via="dhcp (nmcli)", upstream=ODD)
     fs = threat.assess_device(st.device(did), st.evidence(did), {}, {}, [])
     assert [f["severity"] for f in fs if "DNS" in f["title"]] == ["high"]
+    st.add_evidence(did, "dns", "ptr", "router.example.lan")
     brief = wizard.evidence_brief(st.device(did), st.evidence(did))
-    assert "dns." not in brief and ODD[0] not in brief
+    assert "dns.servers" not in brief and "dns.baseline" not in brief and ODD[0] not in brief
+    assert "dns.ptr: router.example.lan" in brief  # reverse DNS still helps identify it
 
 
 def test_timeline_event_on_change_with_severity_by_what_it_changed_to():

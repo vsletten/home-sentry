@@ -89,7 +89,9 @@ ran, the servers the gateway forwards to. The first sight is the baseline. A cha
 timeline event (high if the new set has an address HomeSentry doesn't recognize, medium
 otherwise); a set that differs from the baseline is a *medium* finding, and an unrecognized
 resolver is a *high* finding even on the first scan, because a box that was already
-hijacked when HomeSentry arrived must not become "normal". "Recognized" means your gateway, a
+hijacked when HomeSentry arrived must not become "normal" (*medium* when it was read only from
+this machine's own resolver config, which a manual or VPN setting can explain, rather than
+from the DHCP lease or the gateway). "Recognized" means your gateway, a
 device on your LAN, Tailscale MagicDNS, or a well-known resolver (Comcast, Cloudflare, Google,
 Quad9, OpenDNS, NextDNS, AdGuard, Control D, Mullvad, the big US ISPs...); a private IPv4
 address outside your LAN (say, a Pi-hole on another VLAN) is unrecognized until you accept it. Accepting a DNS

@@ -57,8 +57,10 @@ def evidence_brief(device: dict[str, Any], evidence: list[dict[str, Any]]) -> st
     if device.get("hostname"):
         lines.append(f"DNS name: {device['hostname']}")
     for e in evidence:
-        if e["key"] in PRIVATE_KEYS or e["source"] in ("auto", "gateway_cfg", "dns"):
+        if e["key"] in PRIVATE_KEYS or e["source"] in ("auto", "gateway_cfg"):
             continue
+        if e["source"] == "dns" and e["key"] in ("servers", "baseline"):
+            continue  # resolver state (DNS watch); a dns.ptr name is a real identity clue
         lines.append(f"{e['source']}.{e['key']}: {e['value']}")
     cur = {k: device.get(k) for k in ("device_type", "make", "model", "firmware", "label")}
     lines.append(f"Current best guess: {json.dumps(cur)} (confidence {device.get('confidence')})")
