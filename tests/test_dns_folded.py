@@ -257,6 +257,33 @@ def test_stale_fold_does_not_redirect_a_reused_gateway(house):
     assert dns.stored(st.evidence(own))["dhcp"] == ["9.9.9.9"]
 
 
+def test_ambiguous_same_box_fold_records_no_lease(house):
+    """Two boxes on the appliance LAN could own the sensor LAN's gateway MAC: the inventory
+    still folds it, but no lease is attributed to either."""
+    st, _, probes = house
+    twin = st.upsert_seen("e4:d1:24:00:10:a0", "10.99.0.3", None, "TestCo", network=LAN)
+    rows = {d["id"]: _dns_rows(st, d["id"]) for d in st.devices()}
+    logs: list[str] = []
+    got = scan.ingest_probe(
+        st, _probe({"servers": ["8.8.8.8"], "via": "dhcp (ipconfig)"}), "test-mini", logs.append
+    )
+    assert got["dns_skipped"] == {WIFI: "no gateway device sighted for this LAN"}
+    assert {d: _dns_rows(st, d) for d in rows} == rows
+    assert twin in rows and any(m.startswith(f"dns: skipping {WIFI}:") for m in logs)
+
+
+def test_legacy_record_without_gateway_is_not_judged_by_a_moved_address(tmp_path):
+    st = Store(tmp_path / "t.db")
+    mac = "00:11:22:00:00:01"
+    did = st.upsert_seen(mac, MODEM, None, "V", network=LAN)
+    dns.record(st, did, dhcp=[MODEM], via="dhcp (nmcli)", upstream=None, network=LAN)
+    (rec,) = dns.records(st.evidence(did), MODEM, LAN)
+    assert rec["gateway"] == MODEM  # still on its LAN: its own address is that gateway
+    st.upsert_seen(mac, "10.98.0.1", None, "V", network="10.98.0.0/24")
+    (rec,) = dns.records(st.evidence(did), "10.98.0.1", "10.98.0.0/24")
+    assert (rec["network"], rec["gateway"]) == (LAN, None)  # never the other LAN's address
+
+
 def test_same_set_on_two_lans_of_one_device_raises_two_findings(tmp_path):
     st = Store(tmp_path / "t.db")
     did = st.upsert_seen(ROUTER_LAN_MAC, ROUTER, None, "V", network=LAN)
@@ -374,6 +401,9 @@ def test_standalone_threat_pass_is_serialized_with_scans(tmp_path, monkeypatch, 
         if caller == "cli":
             cli.main(["threats"])
         elif caller == "outside":
+            wrote = []
+            monkeypatch.setattr(outside, "load_conf", lambda: wrote.append(1) or {})
             with pytest.raises(watch.ScanBusy):
                 outside.run_and_record(st, log=lambda m: None)
+            assert wrote == []  # refused before reading/writing anything, not halfway
     assert held == []

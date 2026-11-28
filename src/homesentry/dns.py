@@ -334,11 +334,15 @@ def records(
             continue
         if not isinstance(cur, dict) or (suffix and cur.get("network") != suffix[1:]):
             continue  # a per-LAN record always names its own LAN
+        network = cur.get("network") or device_network
+        # an older record without its gateway address: the device's own address is that
+        # LAN's gateway only while the device is still on that LAN (else: no gateway known)
+        gateway = cur.get("gateway") or (device_ip if network == device_network else None)
         out.append(
             {
                 "suffix": suffix,
-                "network": cur.get("network") or device_network,
-                "gateway": cur.get("gateway") or device_ip,
+                "network": network,
+                "gateway": gateway,
                 "cur": cur,
                 "base": stored(evidence, "baseline" + suffix),
             }

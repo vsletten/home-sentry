@@ -189,7 +189,19 @@ def _record(store, device_id: int, key: str, value: Any) -> None:
 
 def run_and_record(store, log=print, rethreat: bool = True) -> dict[str, Any]:
     """Every layer that's available, recorded where the exposure lives: router/WAN results on
-    the gateway, port forwards and IPv6 results on the device they point at."""
+    the gateway, port forwards and IPv6 results on the device they point at. Standalone
+    (`rethreat`), it holds the scan lock from the first write through its threat pass, so a
+    scan's assessment never misses the evidence it records (the watch loop calls it with
+    rethreat=False, just before its own scan)."""
+    if not rethreat:
+        return _run_and_record(store, log, rethreat)
+    from .watch import scan_lock
+
+    with scan_lock():
+        return _run_and_record(store, log, rethreat)
+
+
+def _run_and_record(store, log, rethreat: bool) -> dict[str, Any]:
     from . import discover, exposure, threat
 
     conf = load_conf() or {}
@@ -280,10 +292,7 @@ def run_and_record(store, log=print, rethreat: bool = True) -> dict[str, Any]:
             log(f"outside-in: InternetDB lookup failed: {e}")
 
     if rethreat:  # the watch loop runs the threat pass itself right after
-        from .watch import scan_lock
-
-        with scan_lock():  # a scan replaces findings too: never interleave the two
-            threat.run(store, log=log)
+        threat.run(store, log=log)  # under the caller's scan lock
     return out
 
 

@@ -175,8 +175,8 @@ def main(argv: list[str] | None = None) -> None:
 
         try:
             outside.run_and_record(store)
-        except ScanBusy as e:  # recorded; the next scan's threat pass assesses it
-            print(f"threat pass skipped: {e}")
+        except ScanBusy as e:  # nothing recorded; the timer's tick runs it when due
+            print(f"skipped: {e}")
         return
     if a.cmd == "gateway":
         import json

@@ -216,13 +216,16 @@ def _alias(store, net, ip, mac, sensor_macs) -> int | None:
                 store.add_evidence(d["id"], "sensor", "also_at", f"{ip} on {ctx['cidr']}")
                 return d["id"]
     if ip == ctx.get("gateway"):
-        for d in others:
-            if sensors.same_box(d["mac"], mac):
-                store.add_evidence(d["id"], "sensor", "routes_network", ctx["cidr"])
-                store.add_evidence(d["id"], "sensor", "inner_address", f"{ip} ({mac})")
-                # this probe's fold, for the DNS pass: persisted fold evidence is history
+        boxes = [d for d in others if sensors.same_box(d["mac"], mac)]
+        if boxes:
+            d = boxes[0]
+            store.add_evidence(d["id"], "sensor", "routes_network", ctx["cidr"])
+            store.add_evidence(d["id"], "sensor", "inner_address", f"{ip} ({mac})")
+            # this probe's fold, for the DNS pass (stored fold evidence is history); only an
+            # unambiguous one: the inventory may fold into the first box, a lease may not
+            if len(boxes) == 1:
                 net["gateway_fold"] = (ip, mac, d["id"])
-                return d["id"]
+            return d["id"]
     return None
 
 
