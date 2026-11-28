@@ -58,6 +58,13 @@ CREATE TABLE IF NOT EXISTS ask_turns(
 """
 
 IDENTITY_FIELDS = ("label", "device_type", "make", "model", "firmware", "notes")
+# The device columns a threat assessment depends on (threat.assess_device): a change to any
+# of them invalidates an in-flight assessment. last_seen/online churn every scan and do not.
+ASSESSED_FIELDS = ("device_type", "make", "ip", "network", "retired")
+
+
+def assessed_state(device: dict[str, Any] | None) -> dict[str, Any] | None:
+    return None if device is None else {k: device.get(k) for k in ASSESSED_FIELDS}
 
 
 class Store:
@@ -312,26 +319,113 @@ class Store:
         findings: list[dict[str, Any]],
         *,
         expected_evidence: list[dict[str, Any]] | None = None,
+        expected_device: dict[str, Any] | None = None,
     ) -> bool:
         """Publish only if the assessed evidence is still current; False changes nothing.
 
         Compare the complete snapshot, not max(ts): deleting/replacing a non-newest row
-        must invalidate it too. The private connection keeps another thread's commit on
-        self.db from ending the check/write transaction. No assessment or I/O runs here.
+        must invalidate it too. With `expected_device`, the device must also still exist,
+        not be retired, and have the ASSESSED_FIELDS the assessment saw. The private
+        connection keeps another thread's commit on self.db from ending the check/write
+        transaction. No assessment or I/O runs here.
         """
+        return self._private(
+            self._replace_findings, device_id, findings, expected_evidence, expected_device
+        )
+
+    def _private(self, fn, *args):
+        """Run fn(conn, *args) on a connection of its own (the shared one for :memory:)."""
         with self._write_lock:
             conn = self.db if self.path == ":memory:" else sqlite3.connect(self.path, timeout=30)
             conn.row_factory = sqlite3.Row
             try:
-                return self._replace_findings(conn, device_id, findings, expected_evidence)
+                return fn(conn, *args)
             finally:
                 if conn is not self.db:
                     conn.close()
 
+    def refresh_findings(
+        self,
+        device_id: int,
+        fn: Callable[
+            [dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]],
+            tuple[list[int], list[dict[str, Any]]] | None,
+        ],
+    ) -> bool:
+        """Edit part of one active device's published findings in one IMMEDIATE transaction.
+
+        `fn(device, evidence, findings)` sees the current rows and returns (finding ids to
+        delete, findings to add), or None to change nothing. A retired or missing device is
+        never touched. Returns whether anything changed. No I/O may run in `fn`."""
+        return self._private(self._refresh_findings, device_id, fn)
+
     @staticmethod
-    def _replace_findings(conn, device_id, findings, expected_evidence) -> bool:
+    def _refresh_findings(conn, device_id, fn) -> bool:
         conn.execute("BEGIN IMMEDIATE")
         try:
+            row = conn.execute("SELECT * FROM devices WHERE id=?", (device_id,)).fetchone()
+            if row is None or row["retired"]:
+                conn.rollback()
+                return False
+            evidence = conn.execute(
+                "SELECT source, key, value, ts FROM evidence WHERE device_id=?"
+                " ORDER BY source, key",
+                (device_id,),
+            ).fetchall()
+            published = []
+            for r in conn.execute("SELECT * FROM findings WHERE device_id=?", (device_id,)):
+                f = dict(r)
+                f["data"] = json.loads(f["data"] or "{}")
+                published.append(f)
+            change = fn(dict(row), [dict(r) for r in evidence], published)
+            if change is None or not (change[0] or change[1]):
+                conn.rollback()
+                return False
+            drop, add = change
+            conn.executemany(
+                "DELETE FROM findings WHERE device_id=? AND id=?", [(device_id, i) for i in drop]
+            )
+            Store._insert_findings(conn, device_id, add)
+            conn.commit()
+            return True
+        except BaseException:
+            conn.rollback()
+            raise
+
+    @staticmethod
+    def _insert_findings(conn, device_id, findings) -> None:
+        now = time.time()
+        conn.executemany(
+            "INSERT INTO findings(device_id, ts, severity, kind, title, detail, data)"
+            " VALUES(?,?,?,?,?,?,?)",
+            [
+                (
+                    device_id,
+                    now,
+                    f["severity"],
+                    f["kind"],
+                    f["title"],
+                    f.get("detail"),
+                    json.dumps(f.get("data") or {}),
+                )
+                for f in findings
+            ],
+        )
+
+    @staticmethod
+    def _replace_findings(conn, device_id, findings, expected_evidence, expected_device) -> bool:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            if expected_device is not None:
+                row = conn.execute("SELECT * FROM devices WHERE id=?", (device_id,)).fetchone()
+                now_state = assessed_state(dict(row) if row else None)
+                if (
+                    now_state is None
+                    or now_state["retired"]
+                    or now_state != assessed_state(expected_device)
+                ):
+                    conn.rollback()
+                    return False
             if expected_evidence is not None:
                 rows = conn.execute(
                     "SELECT source, key, value, ts FROM evidence WHERE device_id=?", (device_id,)
@@ -343,24 +437,8 @@ class Store:
                 if snapshot(rows) != snapshot(expected_evidence):
                     conn.rollback()
                     return False
-            now = time.time()
             conn.execute("DELETE FROM findings WHERE device_id=?", (device_id,))
-            conn.executemany(
-                "INSERT INTO findings(device_id, ts, severity, kind, title, detail, data)"
-                " VALUES(?,?,?,?,?,?,?)",
-                [
-                    (
-                        device_id,
-                        now,
-                        f["severity"],
-                        f["kind"],
-                        f["title"],
-                        f.get("detail"),
-                        json.dumps(f.get("data") or {}),
-                    )
-                    for f in findings
-                ],
-            )
+            Store._insert_findings(conn, device_id, findings)
             conn.commit()
             return True
         except BaseException:

@@ -479,6 +479,28 @@ def is_dns_fkey(fkey: str) -> bool:
     return fkey.startswith(("config:DNS points at", "config:DNS resolvers changed"))
 
 
+def refresh_findings(store, device_id: int) -> bool:
+    """Bring one device's published DNS findings in line with its stored DNS records, e.g.
+    right after an accept moved a baseline: a finding the current records no longer raise is
+    dropped (an accepted change from the old baseline), one they raise but is not published
+    is added. Every other finding is left exactly as the last threat pass published it.
+    Read and written in one transaction (Store.refresh_findings); a retired device is never
+    touched. Returns whether anything changed."""
+    from .watch import finding_key  # watch imports this module
+
+    def update(device, evidence, published):
+        now = {
+            finding_key(f): f
+            for f in device_findings(evidence, device.get("ip"), device.get("network"))
+        }
+        have = {finding_key(f): f["id"] for f in published if is_dns_fkey(finding_key(f))}
+        drop = [i for k, i in have.items() if k not in now]
+        add = [f for k, f in now.items() if k not in have]
+        return drop, add
+
+    return store.refresh_findings(device_id, update)
+
+
 # ---- findings ------------------------------------------------------------------------
 def changed(cur: dict[str, Any], base: dict[str, Any]) -> list[str]:
     """Which parts differ from the baseline (order ignored; a part the baseline never had

@@ -438,14 +438,20 @@ def run(store: Store, log=print) -> dict[str, Any]:
         for attempt in range(3):
             snapshot = evid[d["id"]]
             fs = assess_device(d, snapshot, kev, nvd, cycles, os_cycles)
-            if store.replace_findings(d["id"], fs, expected_evidence=snapshot):
+            if store.replace_findings(d["id"], fs, expected_evidence=snapshot, expected_device=d):
                 break
-            log(f"device {d['id']}: evidence changed during assessment (attempt {attempt + 1}/3)")
+            log(f"device {d['id']}: changed during assessment (attempt {attempt + 1}/3)")
+            current = store.device(d["id"])
+            if current is None or current["retired"]:
+                # Retired (its findings went with it) or gone: it stays hidden, nothing to count.
+                fs = []
+                break
             if attempt == 2:
                 # Never publish an obsolete assessment, even under sustained churn. Count
                 # only the retained rows, not the rejected findings, and let the next pass retry.
                 fs = store.findings(d["id"])
                 break
+            d = current  # reassess with the device fields as they are now
             evid[d["id"]] = snapshot = store.evidence(d["id"])
             # Changed evidence may introduce products that the original snapshot did not
             # need. Fetch their intelligence outside the replacement transaction.
