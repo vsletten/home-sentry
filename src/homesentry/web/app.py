@@ -177,10 +177,17 @@ def create_app(store: Store | None = None, llm: LLM | None = None) -> FastAPI:
         page then shows the current finding, to accept or not). The baseline moves first: if
         the request dies before the accept lands, the finding is still listed (a high one) or
         gone because its set is the baseline now (a medium one); neither leaves an accepted
-        key over a baseline the owner moved away from."""
+        key over a baseline the owner moved away from. The published DNS findings are then
+        refreshed from the stored records, so a threat pass that published before the click
+        does not leave the obsolete "changed from the baseline" finding until the next pass.
+        The refresh runs even when nothing was re-baselined: a click retried after a request
+        died between the baseline move and the refresh still clears that finding, and a stale
+        click shows the current one. No scan lock: an owner click never waits for a scan."""
         if dns.is_dns_fkey(fkey):
             dev = S().device(device_id) or {}
-            if not dns.rebaseline(S(), device_id, fkey, dev.get("ip"), dev.get("network")):
+            moved = dns.rebaseline(S(), device_id, fkey, dev.get("ip"), dev.get("network"))
+            dns.refresh_findings(S(), device_id)
+            if not moved:
                 return
         S().accept_risk(device_id, fkey, note)
 
